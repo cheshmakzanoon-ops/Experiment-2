@@ -38,6 +38,7 @@ class RecoveryDialogTest {
     @get:Rule val compose = createComposeRule()
 
     private val compact = Modifier.width(312.dp).heightIn(max = 300.dp)
+
     // A dialog owns a separate Android window. Scale its actual text style instead of the host's density.
     private val largeText = Typography().let { it.copy(bodyMedium = it.bodyMedium.copy(fontSize = 24.sp, lineHeight = 32.sp)) }
     private val announcement = SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite)
