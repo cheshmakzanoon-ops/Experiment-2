@@ -567,7 +567,12 @@ object GifEncoder {
                 prefix = current
             }
 
-            if (prefix != -1) writeCode(prefix)
+            if (prefix != -1) {
+                writeCode(prefix)
+                // Reading the last prefix lets the decoder add its pending dictionary entry.
+                // Even the end marker must use the wider code when that entry fills the table.
+                if (nextCode == (1 shl codeSize) && codeSize < MAX_CODE_SIZE) codeSize++
+            }
             writeCode(endCode)
 
             // Flush remaining bits.
