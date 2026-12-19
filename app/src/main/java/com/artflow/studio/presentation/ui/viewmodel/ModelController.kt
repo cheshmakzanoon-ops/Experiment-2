@@ -10,6 +10,7 @@ import com.artflow.studio.domain.model.brush.StrokePoint
 import com.artflow.studio.domain.repository.canvas.CanvasRepository
 import com.artflow.studio.domain.repository.canvas.SavedCanvas
 import com.artflow.studio.presentation.ui.components.canvas.ModelPainter
+import com.artflow.studio.presentation.ui.components.canvas.commitStrokeOrError
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -186,9 +187,16 @@ class ModelController(
                         current?.matches(repository) == true &&
                         segments.all { it.belongsTo(repository) }
                 try {
-                    if (valid) segments.forEach { repository.endStroke(it.id) }
+                    if (!valid) return
+                    for (segment in segments) {
+                        val failure = repository.commitStrokeOrError(segment.id)
+                        if (failure != null) {
+                            notify(failure)
+                            break
+                        }
+                    }
                 } finally {
-                    // Also releases any remaining provisional state if rendering throws part-way through.
+                    // Drop the remaining previews on failure, keeping earlier segments and their undo steps.
                     cancel()
                 }
             }
