@@ -117,7 +117,7 @@ internal class PackageUpgradeWorkflow(
             awaitGallery()
             compose.onNodeWithText(before.name).performClick()
             compose.waitUntil(TIMEOUT_MS) { compose.onAllNodesWithText("Recover").fetchSemanticsNodes().isNotEmpty() }
-            compose.onNodeWithText("Recover").performClick()
+            compose.onNodeWithText("Recover").performScrollTo().performClick()
             awaitCanvas(scenario)
             compose.waitUntil(TIMEOUT_MS) { pixels().contentEquals(expectedRecovery) }
             assertArrayEquals("Recovery UI must restore the old app's newer artwork", expectedRecovery, pixels())

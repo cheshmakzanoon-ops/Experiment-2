@@ -105,8 +105,10 @@ class ArtworkWorkflowTest {
             val recoveredPixels = pixels()
             ActivityScenario.launch(MainActivity::class.java).use { scenario ->
                 awaitGallery()
+                assertTrue(appears(name, 15_000))
                 compose.onNodeWithText(name).performClick()
                 awaitCanvas(scenario)
+                assertTrue(appears("Autosave found", 15_000))
                 compose.onNodeWithText("Discard autosave").performScrollTo().performClick()
                 compose.onNodeWithText("Go back").performClick()
                 compose.onNodeWithText("Decide later").performClick()
@@ -123,8 +125,10 @@ class ArtworkWorkflowTest {
                 awaitGallery()
                 assertArrayEquals(recovery, storage.autosaveFile(id).readBytes())
 
+                assertTrue(appears(name, 15_000))
                 compose.onNodeWithText(name).performClick()
                 awaitCanvas(scenario)
+                assertTrue(appears("Autosave found", 15_000))
                 compose.onNodeWithText("Save as copy").performScrollTo().performClick()
                 compose.waitUntil(15_000) { compose.onAllNodesWithText("Autosave found").fetchSemanticsNodes().isEmpty() }
                 val copy = runBlocking { projects.getAllProjects().first().single { it.name == recoveredName } }
@@ -136,6 +140,7 @@ class ArtworkWorkflowTest {
                 assertFalse(recoveredPixels.contentEquals(pixels()))
                 compose.onNodeWithText("Gallery").performClick()
                 awaitGallery()
+                assertTrue(appears(recoveredName, 15_000))
                 compose.onNodeWithText(recoveredName).performClick()
                 awaitCanvas(scenario)
                 compose.onNodeWithText("Autosave found").assertDoesNotExist()

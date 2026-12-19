@@ -1901,7 +1901,8 @@ fun CanvasScreen(
             onDismissRequest = { if (!saving) showExitConfirm = false },
             title = { Text(stringResource(R.string.canvasscreen_save_changes)) },
             text = {
-                Text(stringResource(if (protected) R.string.recovery_exit_notice else R.string.canvasscreen_this_project_has_unsaved_changes))
+                val message = if (protected) R.string.recovery_exit_notice else R.string.canvasscreen_this_project_has_unsaved_changes
+                Text(stringResource(message))
             },
             confirmButton = {
                 TextButton(enabled = !saving, onClick = {

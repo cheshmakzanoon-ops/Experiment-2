@@ -58,7 +58,14 @@ class ProjectCopySnapshotTest {
             assertFalse(storage.hasAutosave(PROJECT))
             assertEquals("damaged", storage.documentFile(PROJECT).readText())
             storage.deleteProjectFiles(PROJECT)
-            assertEquals("Recovery", storage.loadDocument(COPY)!!.layers.single().name)
+            assertEquals(
+                "Recovery",
+                storage
+                    .loadDocument(COPY)!!
+                    .layers
+                    .single()
+                    .name,
+            )
             assertArrayEquals(pixels, storage.readRaster(COPY, raster))
         }
 
@@ -71,8 +78,22 @@ class ProjectCopySnapshotTest {
             assertEquals(storage.documentFile(COPY).length(), storage.autosaveFile(PROJECT).length())
             val result = runCatching { storage.retireCopiedAutosave(PROJECT, COPY) }
             assertTrue(result.exceptionOrNull() is IllegalStateException)
-            assertEquals("Later", storage.loadAutosave(PROJECT)!!.layers.single().name)
-            assertEquals("First", storage.loadDocument(COPY)!!.layers.single().name)
+            assertEquals(
+                "Later",
+                storage
+                    .loadAutosave(PROJECT)!!
+                    .layers
+                    .single()
+                    .name,
+            )
+            assertEquals(
+                "First",
+                storage
+                    .loadDocument(COPY)!!
+                    .layers
+                    .single()
+                    .name,
+            )
         }
 
     @Test
