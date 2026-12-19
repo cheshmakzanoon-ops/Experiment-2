@@ -253,6 +253,47 @@ class RecoverySessionSafetyTest {
         }
 
     @Test
+    fun reopeningWaitsForThePreviousEditorsRecoveryEvenBeforeTheFirstExplicitSave() =
+        runTest {
+            Dispatchers.setMain(UnconfinedTestDispatcher(testScheduler))
+            try {
+                for (hasSaved in listOf(false, true)) {
+                    val fixture = Fixture(temporary.newFolder("reopen-$hasSaved"))
+                    val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+                    val controller = CanvasRecoveryController(fixture.canvas, scope, {}, {}, {})
+                    try {
+                        fixture.canvas.loadOrCreate(FIRST, 8, 6, 72)
+                        if (hasSaved) fixture.canvas.saveCanvas(FIRST)
+                        fixture.canvas.addLayer("Leaving editor")
+                        controller.onProjectOpened(FIRST, false)
+                        val gate = fixture.io.pauseNext()
+                        controller.saveOnBackground(FIRST)
+                        gate.awaitEntered()
+                        scope.cancel()
+                        val before = fixture.io.dispatchCount
+                        val reopening =
+                            async(start = CoroutineStart.UNDISPATCHED) {
+                                if (hasSaved) fixture.canvas.loadCanvas(FIRST) else fixture.canvas.loadOrCreate(FIRST, 8, 6, 72)
+                            }
+                        assertEquals("A partial save must not be read", before, fixture.io.dispatchCount)
+                        gate.resume()
+                        await { requireNotNull(reopening.await()) }
+                        assertTrue(fixture.canvas.hasUnresolvedRecovery(FIRST))
+                        fixture.canvas.discardSessionAutosave(FIRST)
+                        assertTrue(fixture.canvas.hasUnresolvedRecovery(FIRST))
+                        requireNotNull(fixture.canvas.recoverAutosave(FIRST))
+                        assertTrue(fixture.canvas.getAllLayers().any { it.name == "Leaving editor" })
+                    } finally {
+                        scope.cancel()
+                        fixture.close()
+                    }
+                }
+            } finally {
+                Dispatchers.resetMain()
+            }
+        }
+
+    @Test
     fun anAdmittedBackgroundRecoveryFinishesAfterTheEditorScopeCloses() =
         runTest {
             Dispatchers.setMain(UnconfinedTestDispatcher(testScheduler))
@@ -335,6 +376,9 @@ class RecoverySessionSafetyTest {
         private var pending: Gate? = null
         private val gates = mutableListOf<Gate>()
 
+        @Volatile var dispatchCount = 0
+            private set
+
         @Synchronized
         fun pauseNext(): Gate {
             check(pending == null)
@@ -348,7 +392,11 @@ class RecoverySessionSafetyTest {
             context: CoroutineContext,
             block: Runnable,
         ) {
-            val gate = synchronized(this) { pending.also { pending = null } }
+            val gate =
+                synchronized(this) {
+                    dispatchCount++
+                    pending.also { pending = null }
+                }
             if (gate == null) Dispatchers.IO.dispatch(context, block) else gate.hold { Dispatchers.IO.dispatch(context, block) }
         }
 

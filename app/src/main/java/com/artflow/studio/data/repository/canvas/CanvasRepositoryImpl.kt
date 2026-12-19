@@ -380,11 +380,20 @@ class CanvasRepositoryImpl
             width: Int,
             height: Int,
             dpi: Int,
+        ): CanvasState? = saveMutex.withLock { loadOrCreateLocked(projectId, width, height, dpi) }
+
+        // A preceding editor can finish an admitted background write after its scope is cancelled.
+        // Read the primary and decide whether to protect recovery in the same critical section.
+        private suspend fun loadOrCreateLocked(
+            projectId: Long,
+            width: Int,
+            height: Int,
+            dpi: Int,
         ): CanvasState? {
             var primaryLoadFailed = false
             val loaded =
                 try {
-                    loadCanvas(projectId)
+                    loadCanvasLocked(projectId)
                 } catch (cancelled: kotlinx.coroutines.CancellationException) {
                     throw cancelled
                 } catch (primaryFailure: Exception) {
@@ -416,6 +425,9 @@ class CanvasRepositoryImpl
         }
 
         override suspend fun loadCanvas(projectId: Long): CanvasState? =
+            saveMutex.withLock { loadCanvasLocked(projectId) }
+
+        private suspend fun loadCanvasLocked(projectId: Long): CanvasState? =
             withState {
                 val document = storage.loadDocument(projectId) ?: return@withState null
                 applyDocument(projectId, document)
