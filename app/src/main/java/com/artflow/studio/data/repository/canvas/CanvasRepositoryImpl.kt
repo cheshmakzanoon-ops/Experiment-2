@@ -4438,13 +4438,14 @@ class CanvasRepositoryImpl
         override fun undoForShapeEdit(): Boolean = undo(requireRedo = true)
 
         private fun undo(requireRedo: Boolean): Boolean {
+            // An undo request always ends the current slider gesture, even with empty history.
+            layerParameterGesture = null
+            opacityRun = null
             if (undoStack.isEmpty()) return false
             val current = currentSnapshot()
             // Trimming prefers the newest redo, but a single state larger than the whole
             // allowance would be discarded too. A cancelled shape edit would then lose its stroke.
             if (requireRedo && historyBufferBytes(sequenceOf(current)) > rasterBudget.historyBytes) return false
-            layerParameterGesture = null
-            opacityRun = null
             val snapshot = undoStack.removeLast()
             historyMark++
             historyPosition--
