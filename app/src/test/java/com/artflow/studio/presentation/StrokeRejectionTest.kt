@@ -58,6 +58,7 @@ class StrokeRejectionTest {
         runTest {
             canvas.createCanvas(64, 64, 72)
             val original = requireNotNull(canvas.compositeBuffer()).pixels.copyOf()
+            val preview = requireNotNull(canvas.compositePreview()).pixels.copyOf()
             val history = canvas.historyMark
             val previews = mutableListOf<Boolean>()
             val controller = ModelController(rejectSegment(1), backgroundScope, messages::add)
@@ -71,7 +72,8 @@ class StrokeRejectionTest {
             assertEquals(history, canvas.historyMark)
             assertNull(canvas.activeStroke(1))
             assertNull(canvas.activeStroke(2))
-            assertArrayEquals(original, requireNotNull(canvas.compositePreview()).pixels)
+            assertArrayEquals(preview, requireNotNull(canvas.compositePreview()).pixels)
+            assertArrayEquals(original, requireNotNull(canvas.compositeBuffer()).pixels)
 
             painter.begin(0.5f, 0.5f, 1f)
             painter.finish()
@@ -85,6 +87,7 @@ class StrokeRejectionTest {
         runTest {
             canvas.createCanvas(64, 64, 72)
             val original = requireNotNull(canvas.compositeBuffer()).pixels.copyOf()
+            val preview = requireNotNull(canvas.compositePreview()).pixels.copyOf()
             val depth = canvas.undoDepth
             val controller = ModelController(rejectSegment(2), backgroundScope, messages::add)
             val painter = controller.painter({ brush }, canvas::getActiveLayerId)
@@ -98,6 +101,7 @@ class StrokeRejectionTest {
             assertNull(canvas.activeStroke(3))
             assertFalse(original.contentEquals(requireNotNull(canvas.compositeBuffer()).pixels))
             assertTrue(canvas.undo())
-            assertArrayEquals(original, requireNotNull(canvas.compositePreview()).pixels)
+            assertArrayEquals(preview, requireNotNull(canvas.compositePreview()).pixels)
+            assertArrayEquals(original, requireNotNull(canvas.compositeBuffer()).pixels)
         }
 }
