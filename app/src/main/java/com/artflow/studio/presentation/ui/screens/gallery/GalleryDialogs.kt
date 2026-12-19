@@ -14,6 +14,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.res.stringResource
 import com.artflow.studio.R
 import com.artflow.studio.domain.model.Project
+import com.artflow.studio.presentation.ui.viewmodel.MAX_STACK_NAME
 import com.artflow.studio.presentation.ui.viewmodel.MainUiState
 import com.artflow.studio.presentation.ui.viewmodel.MainViewModel
 
@@ -41,15 +42,15 @@ internal class GalleryDialogs {
 internal fun GalleryDialogHost(
     dialogs: GalleryDialogs,
     uiState: MainUiState,
-    chosen: Set<Long>?,
+    chosen: List<Project>,
     viewModel: MainViewModel,
     onBatchDone: () -> Unit,
 ) {
     dialogs.preview?.let { (projects, index) ->
         GalleryPreview(projects, index, viewModel::previewImage) { dialogs.preview = null }
     }
-    dialogs.batch?.let { action ->
-        BatchDialog(action, selectedProjects(uiState, chosen.orEmpty()), existingStacks(uiState), viewModel) { done ->
+    dialogs.batch?.takeIf { chosen.isNotEmpty() }?.let { action ->
+        BatchDialog(action, chosen, existingStacks(uiState), viewModel) { done ->
             dialogs.batch = null
             if (done) onBatchDone()
         }
@@ -84,7 +85,7 @@ private fun StackActionDialog(
 ) {
     when (action.command) {
         StackCommand.RENAME ->
-            TextDialog(stringResource(R.string.gallery_stack_rename), action.name, onDismiss = onClose) { name ->
+            RenameStackDialog(action.name, stacks, onDismiss = onClose) { name ->
                 viewModel.renameStack(action.name, name)
                 onClose()
             }
@@ -101,20 +102,35 @@ private fun StackActionDialog(
     }
 }
 
-/** One line of text to confirm or cancel. */
+/** A rename must not silently merge two stacks. Merging has its own explicit command. */
 @Composable
-private fun TextDialog(
-    title: String,
+private fun RenameStackDialog(
     initial: String,
+    stacks: List<String>,
     onDismiss: () -> Unit,
     onConfirm: (String) -> Unit,
 ) {
     var text by remember(initial) { mutableStateOf(initial) }
+    val name = text.trim()
+    val collision = name != initial && name in stacks
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(title) },
-        text = { OutlinedTextField(value = text, onValueChange = { text = it }, singleLine = true) },
-        confirmButton = { TextButton(onClick = { onConfirm(text) }, enabled = text.isNotBlank()) { Text(stringResource(R.string.ok)) } },
+        title = { Text(stringResource(R.string.gallery_stack_rename)) },
+        text = {
+            OutlinedTextField(
+                value = text,
+                onValueChange = { text = it.filterNot(Char::isISOControl).take(MAX_STACK_NAME) },
+                label = { Text(stringResource(R.string.galleryscreen_name)) },
+                singleLine = true,
+                isError = collision,
+                supportingText = { if (collision) Text(stringResource(R.string.gallery_stack_name_taken)) },
+            )
+        },
+        confirmButton = {
+            TextButton(onClick = { onConfirm(name) }, enabled = !collision && name.isNotEmpty() && name != initial) {
+                Text(stringResource(R.string.ok))
+            }
+        },
         dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) } },
     )
 }
@@ -129,14 +145,23 @@ private fun RenameDialog(
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.galleryscreen_rename_artwork)) },
-        text = { OutlinedTextField(value = text, onValueChange = { text = it }, singleLine = true) },
-        confirmButton = { TextButton(onClick = { onRename(text) }) { Text(stringResource(R.string.layer_rename)) } },
+        text = {
+            OutlinedTextField(
+                value = text,
+                onValueChange = { text = it },
+                label = { Text(stringResource(R.string.galleryscreen_name)) },
+                singleLine = true,
+            )
+        },
+        confirmButton = {
+            TextButton(onClick = { onRename(text) }, enabled = text.isNotBlank()) { Text(stringResource(R.string.layer_rename)) }
+        },
         dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) } },
     )
 }
 
 @Composable
-private fun DeleteDialog(
+internal fun DeleteDialog(
     project: Project,
     onDismiss: () -> Unit,
     onDelete: () -> Unit,
@@ -154,15 +179,4 @@ private fun DeleteDialog(
     )
 }
 
-internal fun selectedProjects(
-    state: MainUiState,
-    ids: Set<Long>,
-): List<Project> = (state as? MainUiState.Success)?.projects.orEmpty().filter { it.id in ids }
-
-internal fun existingStacks(state: MainUiState): List<String> =
-    (state as? MainUiState.Success)
-        ?.projects
-        ?.mapNotNull { it.stack }
-        ?.distinct()
-        ?.sorted()
-        .orEmpty()
+internal fun existingStacks(state: MainUiState): List<String> = (state as? MainUiState.Success)?.stackNames.orEmpty()

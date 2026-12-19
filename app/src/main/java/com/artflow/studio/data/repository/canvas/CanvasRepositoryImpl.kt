@@ -4659,8 +4659,7 @@ class CanvasRepositoryImpl
             width: Int,
             height: Int,
         ) {
-            val workingBytes = width.toLong() * height * 4L * 6L
-            require(workingBytes <= rasterBudget.heapBytes * 3 / 5) {
+            require(rasterBudget.allowsCanvas(width, height)) {
                 "This canvas is too large for this device; choose smaller dimensions"
             }
         }

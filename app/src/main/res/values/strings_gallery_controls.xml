@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="gallery_creating_artwork">Creating artwork…</string>
+    <string name="gallery_creation_failed">Could not create this artwork. Check the available storage and try again.</string>
+    <string name="gallery_canvas_memory">This canvas needs more memory than this device provides. Choose a smaller size.</string>
+    <string name="gallery_close_search">Close search</string>
+    <string name="gallery_clear_search">Clear search</string>
+    <string name="gallery_no_matches">No artworks match that search</string>
+    <string name="gallery_search_hint">Try a different name.</string>
+    <string name="gallery_empty">No artworks yet</string>
+    <string name="gallery_empty_hint">Tap New artwork to start a canvas. ArtFlow saves your artwork on this device.</string>
+    <string name="gallery_stack_name_taken">A stack already uses this name.</string>
+    <string name="gallery_picker_unavailable">Could not open the file picker. Check that a file manager is available.</string>
+</resources>
