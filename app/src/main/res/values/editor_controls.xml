@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="editor_size_value">%1$d px</string>
+    <string name="editor_opacity_value">%1$d%%</string>
+    <string name="editor_transparent_colour">Transparent</string>
+    <string name="editor_colour_swatch_name">%1$s swatch</string>
+    <string name="editor_history_position">%1$d / %2$d</string>
+    <string name="editor_channel_hue">Hue</string>
+    <string name="editor_channel_saturation">Saturation</string>
+    <string name="editor_channel_red">Red</string>
+    <string name="editor_channel_green">Green</string>
+    <string name="editor_channel_blue">Blue</string>
+    <string name="editor_channel_cyan">Cyan</string>
+    <string name="editor_channel_magenta">Magenta</string>
+    <string name="editor_channel_yellow">Yellow</string>
+    <string name="editor_channel_black">Black</string>
+</resources>

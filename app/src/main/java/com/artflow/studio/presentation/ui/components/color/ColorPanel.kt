@@ -16,6 +16,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -24,9 +25,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
@@ -34,6 +38,7 @@ import com.artflow.studio.R
 import com.artflow.studio.core.color.ColorHarmony
 import com.artflow.studio.core.color.Palette
 import com.artflow.studio.core.color.PaletteLibrary
+import com.artflow.studio.presentation.ui.theme.LocalArtFlowFlags
 
 /**
  * Colour picker (Phases 31-32).
@@ -70,40 +75,28 @@ fun ColorPanel(
                 .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(stringResource(R.string.color_title), style = MaterialTheme.typography.titleMedium)
-                val cmyk =
-                    com.artflow.studio.core.color.IccColorManager
-                        .srgbToCmyk(color)
-                val outOfGamut =
-                    com.artflow.studio.core.color.IccColorManager
-                        .isOutOfCmykGamut(color)
-                val cmykText =
-                    "C${(cmyk.c * 100).toInt()} M${(cmyk.m * 100).toInt()} " +
-                        "Y${(cmyk.y * 100).toInt()} K${(cmyk.k * 100).toInt()}" +
-                        if (outOfGamut) " · Out of CMYK gamut" else ""
-                Text(
-                    text = "${ColorHarmony.nameOf(color)} · ${ColorHarmony.toHex(color)}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Text(
-                    text = cmykText,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = if (outOfGamut) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val compact = maxWidth < 300.dp || LocalDensity.current.fontScale > 1.3f
+            Column {
+                if (compact) ColorReadout(color)
+                Row(
+                    modifier = if (compact) Modifier.horizontalScroll(rememberScrollState()) else Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (!compact) ColorReadout(color, Modifier.weight(1f))
+                    Swatch(previous, { onColorSelected(previous) }, stringResource(R.string.color_previous))
+                    secondary?.let { Swatch(it.color, it.onSwap, stringResource(R.string.color_secondary_swap)) }
+                    Box(
+                        modifier =
+                            Modifier
+                                .size(44.dp)
+                                .clip(CircleShape)
+                                .background(Color(color))
+                                .border(1.dp, MaterialTheme.colorScheme.outline, CircleShape),
+                    )
+                }
             }
-            Swatch(color = previous, onClick = { onColorSelected(previous) }, description = stringResource(R.string.color_previous))
-            secondary?.let { Swatch(color = it.color, onClick = it.onSwap, description = stringResource(R.string.color_secondary_swap)) }
-            Box(
-                modifier =
-                    Modifier
-                        .size(44.dp)
-                        .clip(CircleShape)
-                        .background(Color(color))
-                        .border(1.dp, MaterialTheme.colorScheme.outline, CircleShape),
-            )
         }
 
         when (tab) {
@@ -128,14 +121,16 @@ fun ColorPanel(
             ?.takeIf { tab != ColorTab.PALETTES }
             ?.let { DefaultPaletteRow(it, color, onColorSelected) }
 
-        TabRow(selectedTabIndex = tab.ordinal) {
+        ScrollableTabRow(selectedTabIndex = tab.ordinal, edgePadding = 0.dp) {
             ColorTab.entries.forEach { entry ->
-                Tab(selected = tab == entry, onClick = { tab = entry }, text = { Text(entry.label, maxLines = 1) })
+                Tab(selected = tab == entry, onClick = { tab = entry }, modifier = Modifier.heightIn(min = 48.dp)) {
+                    Text(entry.label, style = MaterialTheme.typography.labelLarge, modifier = Modifier.padding(12.dp), softWrap = false)
+                }
             }
         }
 
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -163,6 +158,36 @@ fun ColorPanel(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun ColorReadout(
+    color: Int,
+    modifier: Modifier = Modifier,
+) {
+    Column(modifier) {
+        Text(stringResource(R.string.color_title), style = MaterialTheme.typography.titleMedium)
+        val cmyk =
+            com.artflow.studio.core.color.IccColorManager
+                .srgbToCmyk(color)
+        val outOfGamut =
+            com.artflow.studio.core.color.IccColorManager
+                .isOutOfCmykGamut(color)
+        val cmykText =
+            "C${(cmyk.c * 100).toInt()} M${(cmyk.m * 100).toInt()} " +
+                "Y${(cmyk.y * 100).toInt()} K${(cmyk.k * 100).toInt()}" +
+                if (outOfGamut) " · Out of CMYK gamut" else ""
+        Text(
+            text = "${ColorHarmony.nameOf(color)} · ${ColorHarmony.toHex(color)}",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Text(
+            text = cmykText,
+            style = MaterialTheme.typography.labelSmall,
+            color = if (outOfGamut) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+        )
     }
 }
 
@@ -217,7 +242,7 @@ private fun ValueTab(
     onColorSelected: (Int) -> Unit,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             // The Hex field below is always shown, so Hex is not a separate mode with sliders of its own.
             ColorHarmony.ColorMode.entries.filter { it != ColorHarmony.ColorMode.HEX }.forEach { entry ->
                 FilterChip(
@@ -251,6 +276,22 @@ private fun SectionLabel(text: String) {
 }
 
 @Composable
+private fun channelName(label: String): String =
+    when (label) {
+        "H" -> stringResource(R.string.editor_channel_hue)
+        "S" -> stringResource(R.string.editor_channel_saturation)
+        "V" -> stringResource(R.string.colorwheel_brightness)
+        "R" -> stringResource(R.string.editor_channel_red)
+        "G" -> stringResource(R.string.editor_channel_green)
+        "B" -> stringResource(R.string.editor_channel_blue)
+        "C" -> stringResource(R.string.editor_channel_cyan)
+        "M" -> stringResource(R.string.editor_channel_magenta)
+        "Y" -> stringResource(R.string.editor_channel_yellow)
+        "K" -> stringResource(R.string.editor_channel_black)
+        else -> label
+    }
+
+@Composable
 private fun ChannelSlider(
     label: String,
     value: Float,
@@ -260,21 +301,35 @@ private fun ChannelSlider(
     onChange: (Float) -> Unit,
 ) {
     var typing by remember { mutableStateOf(false) }
+    val name = channelName(label)
+    val exact = stringResource(R.string.brushparameterslider_exact_value, name)
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text(label, modifier = Modifier.width(34.dp), style = MaterialTheme.typography.labelMedium)
         Slider(
             value = value.coerceIn(range.start, range.endInclusive),
             onValueChange = onChange,
             valueRange = range,
-            modifier = Modifier.weight(1f),
+            modifier =
+                Modifier.weight(1f).semantics {
+                    contentDescription = name
+                    stateDescription = readout
+                },
         )
         // Tap the number to type an exact value, as in Procreate's Value tab.
-        TextButton(onClick = { typing = true }, contentPadding = PaddingValues(horizontal = 4.dp), modifier = Modifier.width(56.dp)) {
+        TextButton(
+            onClick = { typing = true },
+            contentPadding = PaddingValues(horizontal = 4.dp),
+            modifier =
+                Modifier.widthIn(min = 56.dp).semantics {
+                    contentDescription = exact
+                    stateDescription = readout
+                },
+        ) {
             Text(text = readout, style = MaterialTheme.typography.labelSmall, maxLines = 1)
         }
     }
     if (typing) {
-        ChannelValueDialog(label, readout, parse, onDismiss = { typing = false }) {
+        ChannelValueDialog(label, name, readout, parse, onDismiss = { typing = false }) {
             onChange(it)
             typing = false
         }
@@ -284,6 +339,7 @@ private fun ChannelSlider(
 @Composable
 private fun ChannelValueDialog(
     label: String,
+    name: String,
     current: String,
     parse: (String) -> Float?,
     onDismiss: () -> Unit,
@@ -298,6 +354,7 @@ private fun ChannelValueDialog(
             OutlinedTextField(
                 value = text,
                 onValueChange = { text = it.take(8) },
+                label = { Text(name) },
                 singleLine = true,
                 isError = parsed == null,
                 supportingText = { if (parsed == null) Text(stringResource(R.string.color_value_invalid)) },
@@ -352,16 +409,34 @@ private fun Swatch(
     onClick: () -> Unit,
     description: String? = null,
 ) {
+    val transparent = color ushr 24 == 0
+    val hex = remember(color) { ColorHarmony.toHex(color) }
+    val name =
+        if (transparent) {
+            stringResource(R.string.editor_transparent_colour)
+        } else {
+            remember(color) { ColorHarmony.nameOf(color) }
+        }
+    val label = description ?: stringResource(R.string.editor_colour_swatch_name, name)
+    val target = if (LocalArtFlowFlags.current.largeTouchTargets) 56.dp else 48.dp
+    val shape = RoundedCornerShape(8.dp)
     Box(
         modifier =
             Modifier
+                .size(target)
+                .clip(shape)
+                .clickable(role = Role.Button, onClick = onClick)
+                .semantics {
+                    contentDescription = label
+                    stateDescription = hex
+                }.wrapContentSize()
                 .size(34.dp)
-                .clip(RoundedCornerShape(8.dp))
-                .background(Color(color))
-                .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(8.dp))
-                .clickable(onClick = onClick)
-                .then(if (description != null) Modifier.semantics { contentDescription = description } else Modifier),
-    )
+                .background(Color(color), shape)
+                .border(1.dp, MaterialTheme.colorScheme.outline, shape),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (transparent) Icon(Icons.Default.Block, contentDescription = null)
+    }
 }
 
 /** The default palette's swatches in one scrolling row. */

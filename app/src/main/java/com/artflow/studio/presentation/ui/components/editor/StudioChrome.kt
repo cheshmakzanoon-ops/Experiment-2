@@ -8,6 +8,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
@@ -17,13 +18,17 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Redo
+import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -31,16 +36,31 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEvent
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isAltPressed
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isMetaPressed
+import androidx.compose.ui.input.key.isShiftPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.PointerInputScope
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.setProgress
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -55,6 +75,7 @@ import com.artflow.studio.core.tool.ToolType
 import com.artflow.studio.domain.model.brush.MAX_BRUSH_SIZE
 import com.artflow.studio.domain.model.brush.MIN_BRUSH_OPACITY
 import com.artflow.studio.domain.model.brush.MIN_BRUSH_SIZE
+import com.artflow.studio.presentation.ui.theme.LocalArtFlowFlags
 import kotlinx.coroutines.delay
 import kotlin.math.cos
 import kotlin.math.roundToInt
@@ -141,36 +162,40 @@ fun StudioTopBar(
                     listOf(StudioButton.PAINT, StudioButton.SMUDGE, StudioButton.ERASE, StudioButton.LAYERS).forEach { button ->
                         StudioIconButton(button, button in highlighted) { onButton(button) }
                     }
-                    Spacer(Modifier.width(6.dp))
-                    colorSwatch()
-                    Spacer(Modifier.width(10.dp))
                 }
                 val gallery: @Composable () -> Unit = {
-                    TextButton(onClick = { onButton(StudioButton.GALLERY) }) {
+                    TextButton(onClick = { onButton(StudioButton.GALLERY) }, modifier = Modifier.heightIn(min = studioTouchSize())) {
                         Text(StudioButton.GALLERY.label, fontWeight = FontWeight.SemiBold)
                     }
                 }
                 if (maxWidth < COMPACT_BAR_WIDTH) {
-                    // Narrow phones: every button in a single row would squeeze some of them out of reach.
-                    Column(Modifier.padding(horizontal = 4.dp)) {
-                        Row(Modifier.height(48.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Column {
+                        Row(
+                            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
                             gallery()
                             modify()
                         }
-                        Row(
-                            Modifier.fillMaxWidth().height(48.dp),
-                            horizontalArrangement = Arrangement.End,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) { paint() }
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Row(
+                                Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.End,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) { paint() }
+                            // Keep ColorDrop outside the scroller so it owns drags in every direction.
+                            colorSwatch()
+                        }
                     }
                 } else {
-                    Row(Modifier.height(52.dp).padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Row(Modifier.heightIn(min = 52.dp).padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                         gallery()
                         Row(
                             modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState()),
                             verticalAlignment = Alignment.CenterVertically,
                         ) { modify() }
                         paint()
+                        colorSwatch()
                     }
                 }
             }
@@ -181,6 +206,9 @@ fun StudioTopBar(
 
 /** Below this width one row cannot show every button at full size, so the top bar uses two rows. */
 private val COMPACT_BAR_WIDTH = 560.dp
+
+@Composable
+internal fun studioTouchSize(): Dp = if (LocalArtFlowFlags.current.largeTouchTargets) 56.dp else 48.dp
 
 @Composable
 private fun StudioIconButton(
@@ -195,15 +223,13 @@ private fun StudioIconButton(
         checked = active,
         onCheckedChange = { onClick() },
         modifier =
-            if (active) {
-                Modifier
-                    .padding(horizontal = 1.dp)
-                    .clip(pillShape)
-                    .background(activeBg, pillShape)
-                    .border(0.75.dp, activeBorder, pillShape)
-            } else {
-                Modifier.padding(horizontal = 1.dp)
-            },
+            Modifier.size(studioTouchSize()).then(
+                if (active) {
+                    Modifier.clip(pillShape).background(activeBg, pillShape).border(0.75.dp, activeBorder, pillShape)
+                } else {
+                    Modifier
+                },
+            ),
     ) {
         Icon(
             button.icon(),
@@ -244,37 +270,53 @@ fun StudioSidebar(
     actions: StudioSidebarActions,
     modifier: Modifier = Modifier,
 ) {
-    // The sliders share whatever height the editor leaves, so undo and redo always stay on screen.
     BoxWithConstraints(modifier) {
-        val sliderHeight: Dp = ((maxHeight - SIDEBAR_FIXED_HEIGHT) / 2).coerceIn(MIN_SLIDER, MAX_SLIDER)
-        StudioSidebarContent(state, actions, sliderHeight)
+        val target = studioTouchSize()
+        // Leave room for the buttons and gaps. Move history to the next column before a
+        // slider would become too small to touch. Allow for independent dp rounding.
+        val singleColumn = maxHeight >= target * 5 + SIDEBAR_GAP * 8 + 4.dp
+        val fixedHeight = if (singleColumn) target * 3 + SIDEBAR_GAP * 8 else target + SIDEBAR_GAP * 6
+        val sliderHeight = ((maxHeight - fixedHeight - 4.dp) / 2).coerceIn(target, MAX_SLIDER)
+        // Keep the centre of the artwork exposed even when both dimensions are small.
+        val sidebarWidth = (maxWidth / 3).coerceAtLeast(target + SIDEBAR_GAP * 2)
+        StudioSidebarContent(state, actions, sliderHeight, singleColumn, sidebarWidth)
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun StudioSidebarContent(
     state: StudioSidebarState,
     actions: StudioSidebarActions,
     sliderHeight: Dp,
+    singleColumn: Boolean,
+    sidebarWidth: Dp,
 ) {
     var draggingSize by remember { mutableStateOf(false) }
     var draggingOpacity by remember { mutableStateOf(false) }
+    val sizeText = stringResource(R.string.editor_size_value, state.size.roundToInt())
+    val opacityText = stringResource(R.string.editor_opacity_value, (state.opacity * 100).roundToInt())
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         Surface(
+            modifier = Modifier.widthIn(max = sidebarWidth),
             shape = RoundedCornerShape(22.dp),
             color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.88f),
             border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
             shadowElevation = 8.dp,
         ) {
-            Column(
-                modifier = Modifier.padding(horizontal = 7.dp, vertical = 12.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+            // A very short split window can need more columns. Scroll across them, leaving
+            // vertical gestures to the sliders.
+            FlowColumn(
+                modifier = Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = SIDEBAR_GAP, vertical = SIDEBAR_GAP * 2),
+                maxItemsInEachColumn = if (singleColumn) 5 else 3,
+                horizontalArrangement = Arrangement.spacedBy(SIDEBAR_GAP),
+                verticalArrangement = Arrangement.spacedBy(SIDEBAR_GAP),
             ) {
                 VerticalSlider(
                     value = sizeToSlider(state.size, state.sizeRange),
                     onValueChange = { actions.onSize(sliderToSize(it, state.sizeRange)) },
-                    label = "Brush size ${state.size.toInt()} px",
+                    label = stringResource(R.string.studiochrome_brush_size, state.size.roundToInt()),
+                    valueDescription = sizeText,
                     height = sliderHeight,
                     onDraggingChanged = { draggingSize = it },
                 )
@@ -290,6 +332,16 @@ private fun StudioSidebarContent(
                 Box(
                     modifier =
                         Modifier
+                            .size(studioTouchSize())
+                            .semantics {
+                                contentDescription = pickDescription
+                                selected = state.eyedropperActive
+                            }.combinedClickable(
+                                role = Role.Button,
+                                onClick = actions.onModify,
+                                onLongClick = actions.onQuickMenu,
+                                onLongClickLabel = stringResource(R.string.studiochrome_quickmenu),
+                            ).wrapContentSize()
                             .size(28.dp)
                             .clip(RoundedCornerShape(8.dp))
                             .background(modifyBg)
@@ -297,27 +349,38 @@ private fun StudioSidebarContent(
                                 width = 1.75.dp,
                                 color = modifyBorder,
                                 shape = RoundedCornerShape(8.dp),
-                            ).semantics { contentDescription = pickDescription }
-                            .combinedClickable(
-                                onClick = actions.onModify,
-                                onLongClick = actions.onQuickMenu,
-                                onLongClickLabel = stringResource(R.string.studiochrome_quickmenu),
                             ),
-                )
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(Icons.Default.Colorize, contentDescription = null, modifier = Modifier.size(18.dp))
+                }
                 VerticalSlider(
                     value = toSlider(state.opacity, state.opacityRange),
                     onValueChange = { actions.onOpacity(fromSlider(it, state.opacityRange)) },
-                    label = "Opacity ${(state.opacity * 100).toInt()}%",
+                    label = stringResource(R.string.studiochrome_opacity_percent, (state.opacity * 100).roundToInt()),
+                    valueDescription = opacityText,
                     height = sliderHeight,
                     onDraggingChanged = { draggingOpacity = it },
                 )
-                HistoryButton(Icons.Default.Undo, "Undo", state.canUndo, actions.onUndo, actions.onHistory)
-                HistoryButton(Icons.Default.Redo, "Redo", state.canRedo, actions.onRedo, actions.onHistory)
+                HistoryButton(
+                    icon = Icons.AutoMirrored.Filled.Undo,
+                    label = stringResource(R.string.undo),
+                    enabled = state.canUndo,
+                    onClick = actions.onUndo,
+                    onHistory = actions.onHistory,
+                )
+                HistoryButton(
+                    icon = Icons.AutoMirrored.Filled.Redo,
+                    label = stringResource(R.string.redo),
+                    enabled = state.canRedo,
+                    onClick = actions.onRedo,
+                    onHistory = actions.onHistory,
+                )
             }
         }
         if (draggingSize || draggingOpacity) {
             SliderReadoutPill(
-                text = if (draggingSize) "${state.size.roundToInt()} px" else "${(state.opacity * 100).roundToInt()}%",
+                text = if (draggingSize) sizeText else opacityText,
                 previewFraction = if (draggingSize) sizeToSlider(state.size, state.sizeRange) else null,
             )
         }
@@ -368,10 +431,15 @@ private fun HistoryButton(
     val tint = if (enabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.32f)
     Box(
         Modifier
-            .size(36.dp)
+            .size(studioTouchSize())
             .clip(CircleShape)
-            .combinedClickable(enabled = enabled, onClick = onClick, onLongClick = onHistory, onLongClickLabel = "History")
-            .semantics { contentDescription = label },
+            .combinedClickable(
+                enabled = enabled,
+                role = Role.Button,
+                onClick = onClick,
+                onLongClick = onHistory,
+                onLongClickLabel = stringResource(R.string.color_history),
+            ).semantics { contentDescription = label },
         contentAlignment = Alignment.Center,
     ) {
         Icon(icon, contentDescription = null, tint = tint)
@@ -398,27 +466,41 @@ fun HistoryScrubber(
         shadowElevation = 6.dp,
         modifier = modifier.padding(12.dp).widthIn(max = 480.dp),
     ) {
-        Row(Modifier.padding(horizontal = 14.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                "History $undoDepth / $total",
-                style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
-            )
-            Slider(
-                value = undoDepth.toFloat(),
-                onValueChange = { onStep(it.roundToInt()) },
-                valueRange = 0f..total.coerceAtLeast(1).toFloat(),
-                steps = (total - 1).coerceAtLeast(0),
-                enabled = total > 0,
-                modifier = Modifier.weight(1f).padding(horizontal = 8.dp).semantics { contentDescription = "History" },
-            )
-            TextButton(onClick = onDone) { Text("Done") }
+        BoxWithConstraints(Modifier.padding(horizontal = 14.dp, vertical = 6.dp)) {
+            val compact = maxWidth < 280.dp || LocalDensity.current.fontScale > 1.3f
+            val history = stringResource(R.string.color_history)
+            val position = stringResource(R.string.editor_history_position, undoDepth, total)
+            val scrubber: @Composable (Modifier) -> Unit = { track ->
+                Slider(
+                    value = undoDepth.toFloat(),
+                    onValueChange = { onStep(it.roundToInt()) },
+                    valueRange = 0f..total.coerceAtLeast(1).toFloat(),
+                    steps = (total - 1).coerceAtLeast(0),
+                    enabled = total > 0,
+                    modifier =
+                        track.semantics {
+                            contentDescription = history
+                            stateDescription = position
+                        },
+                )
+            }
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "$history $position",
+                        style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                        modifier = if (compact) Modifier.weight(1f) else Modifier,
+                    )
+                    if (!compact) scrubber(Modifier.weight(1f).padding(horizontal = 8.dp))
+                    TextButton(onClick = onDone) { Text(stringResource(R.string.layeropacityoverlay_done)) }
+                }
+                if (compact) scrubber(Modifier.fillMaxWidth())
+            }
         }
     }
 }
 
-/** The sidebar's padding, spacing, modify button, undo and redo; the two sliders get the rest. */
-private val SIDEBAR_FIXED_HEIGHT = 180.dp
-private val MIN_SLIDER = 72.dp
+private val SIDEBAR_GAP = 2.dp
 private val MAX_SLIDER = 170.dp
 
 /** Where [value] sits in [range], from 0 to 1. */
@@ -452,43 +534,53 @@ fun VerticalSlider(
     label: String,
     height: Dp,
     modifier: Modifier = Modifier,
+    valueDescription: String? = null,
     onDraggingChanged: (Boolean) -> Unit = {},
 ) {
     val latest by rememberUpdatedState(onValueChange)
     val latestDrag by rememberUpdatedState(onDraggingChanged)
+    var focused by remember { mutableStateOf(false) }
+    val targetWidth = studioTouchSize()
     val track = MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.78f)
-    val trackBorder = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+    val trackBorder = if (focused) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
     val fill = MaterialTheme.colorScheme.primary.copy(alpha = 0.48f)
     val thumb = MaterialTheme.colorScheme.onSurface
     val thumbRing = MaterialTheme.colorScheme.surface.copy(alpha = 0.75f)
     Canvas(
         modifier =
             modifier
-                .width(26.dp)
+                .width(targetWidth)
                 .height(height)
                 .semantics {
                     contentDescription = label
+                    // A normalized position (especially the square-root size scale) is not a paint value.
+                    if (valueDescription != null) stateDescription = valueDescription
                     progressBarRangeInfo = ProgressBarRangeInfo(value.coerceIn(0f, 1f), 0f..1f)
                     setProgress { target ->
-                        latest(target.coerceIn(0f, 1f))
+                        val next = target.coerceIn(0f, 1f)
+                        if (!target.isFinite() || value == next) return@setProgress false
+                        latest(next)
                         true
                     }
-                }.pointerInput(Unit) {
+                }.onFocusChanged { focused = it.isFocused }
+                .onKeyEvent { it.adjustSlider(value, latest) }
+                .focusable()
+                .pointerInput(Unit) {
                     detectVerticalDragGestures(
                         onDragStart = { latestDrag(true) },
                         onDragEnd = { latestDrag(false) },
                         onDragCancel = { latestDrag(false) },
                     ) { change, _ ->
                         change.consume()
-                        latest((1f - change.position.y / size.height).coerceIn(0f, 1f))
+                        latest(sliderPosition(change.position.y))
                     }
                 }.pointerInput(Unit) {
-                    detectTapGestures { latest((1f - it.y / size.height).coerceIn(0f, 1f)) }
-                },
+                    detectTapGestures { latest(sliderPosition(it.y)) }
+                }.padding(horizontal = (targetWidth - TRACK_WIDTH) / 2),
     ) {
         val radius = CornerRadius(size.width / 2f)
         drawRoundRect(track, cornerRadius = radius)
-        drawRoundRect(trackBorder, cornerRadius = radius, style = Stroke(width = 1.dp.toPx()))
+        drawRoundRect(trackBorder, cornerRadius = radius, style = Stroke(width = (if (focused) 4.dp else 1.dp).toPx()))
         val travel = size.height - size.width
         val top = (1f - value.coerceIn(0f, 1f)) * travel
         drawRoundRect(fill, topLeft = Offset(0f, top), size = Size(size.width, size.height - top), cornerRadius = radius)
@@ -501,6 +593,35 @@ fun VerticalSlider(
             style = Stroke(width = 1.dp.toPx()),
         )
     }
+}
+
+private val TRACK_WIDTH = 26.dp
+
+/** The centre of the drawn thumb stops half a track width before either end. */
+private fun PointerInputScope.sliderPosition(y: Float): Float {
+    val width = TRACK_WIDTH.toPx()
+    val travel = (size.height - width).coerceAtLeast(1f)
+    return (1f - (y - width / 2f) / travel).coerceIn(0f, 1f)
+}
+
+private fun KeyEvent.adjustSlider(
+    value: Float,
+    onChange: (Float) -> Unit,
+): Boolean {
+    if (type != KeyEventType.KeyDown || isShiftPressed) return false
+    if (isCtrlPressed || isMetaPressed || isAltPressed) return false
+    val target =
+        when (key) {
+            Key.DirectionUp -> value + 0.01f
+            Key.DirectionDown -> value - 0.01f
+            Key.PageUp -> value + 0.1f
+            Key.PageDown -> value - 0.1f
+            Key.MoveHome -> 0f
+            Key.MoveEnd -> 1f
+            else -> return false
+        }.coerceIn(0f, 1f)
+    if (target != value) onChange(target)
+    return true
 }
 
 data class SelectionToolbarActions(

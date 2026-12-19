@@ -6,6 +6,7 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -26,11 +27,14 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
 import com.artflow.studio.R
+import com.artflow.studio.core.color.ColorHarmony
 import com.artflow.studio.core.perspective.PerspectiveGuide
 import com.artflow.studio.core.pixels.PixelBuffer
 import com.artflow.studio.core.pixels.SelectionMask
@@ -577,14 +581,33 @@ fun ColorChip(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val label = stringResource(R.string.editorsheets_colour)
+    val transparent = color ushr 24 == 0
+    val value =
+        if (transparent) {
+            stringResource(R.string.editor_transparent_colour)
+        } else {
+            remember(color) { "${ColorHarmony.nameOf(color)} · ${ColorHarmony.toHex(color)}" }
+        }
     Box(
         modifier =
             modifier
-                .size(34.dp)
+                .size(studioTouchSize())
                 .clip(CircleShape)
-                .background(Color(color))
-                .clickable(onClick = onClick),
-    )
+                .clickable(role = Role.Button, onClick = onClick)
+                .semantics {
+                    contentDescription = label
+                    stateDescription = value
+                },
+        contentAlignment = Alignment.Center,
+    ) {
+        val swatch = Modifier.size(34.dp)
+        if (transparent) {
+            Icon(Icons.Default.Block, contentDescription = null, modifier = swatch)
+        } else {
+            Box(swatch.background(Color(color), CircleShape).border(1.dp, MaterialTheme.colorScheme.outline, CircleShape))
+        }
+    }
 }
 
 /** Kept for callers that want a polar helper when drawing radial guides. */
