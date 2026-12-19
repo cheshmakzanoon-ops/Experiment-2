@@ -424,8 +424,7 @@ class CanvasRepositoryImpl
             }
         }
 
-        override suspend fun loadCanvas(projectId: Long): CanvasState? =
-            saveMutex.withLock { loadCanvasLocked(projectId) }
+        override suspend fun loadCanvas(projectId: Long): CanvasState? = saveMutex.withLock { loadCanvasLocked(projectId) }
 
         private suspend fun loadCanvasLocked(projectId: Long): CanvasState? =
             withState {
