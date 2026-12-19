@@ -10,7 +10,6 @@ import com.artflow.studio.core.canvas.LayerTransform
 import com.artflow.studio.core.canvas.StylusButtons
 import com.artflow.studio.core.color.ColorHarmony
 import com.artflow.studio.core.color.ColorProfile
-import com.artflow.studio.core.color.ColorProfiles
 import com.artflow.studio.core.color.Palette
 import com.artflow.studio.core.color.PaletteLibrary
 import com.artflow.studio.core.export.ExportFormat
@@ -421,11 +420,11 @@ class CanvasViewModel
                         if (revision == timelapseRevision || playbackActive) return@collect
                         try {
                             // Private layers (Insert a private photo) are left out of the recording.
+                            val profile = canvasRepository.getColorProfile()
                             val composite = canvasRepository.compositeWithoutPrivateLayers() ?: return@collect
                             ensureActive()
-                            // Stored values are in the document's profile; the recording is sRGB.
-                            val recorded = ColorProfiles.convert(composite, canvasRepository.getColorProfile(), ColorProfile.SRGB)
-                            timelapse.capture(projectId, recorded, _settings.value.timelapseMaxSide) {
+                            if (canvasRepository.contentRevision != revision || currentProjectId != projectId) return@collect
+                            timelapse.capture(projectId, composite, _settings.value.timelapseMaxSide, profile) {
                                 (_uiState.value as? CanvasUiState.Ready)?.projectId == projectId &&
                                     _settings.value.recordTimelapse &&
                                     _timelapseRecording.value
