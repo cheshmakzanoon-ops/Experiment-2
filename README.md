@@ -9,7 +9,9 @@ CPU painting/compositing engine supplies artwork to
 an OpenGL ES 2.0 display surface. It includes pressure-sensitive brushes, layers and masks,
 selections and transforms, animation, reference images, and 3D texture painting.
 
-**Release status:** engineering candidate. Current implementation and verification outcomes are
+**Release status** — engineering candidate. For the current branch, check the exact commit in
+[Actions](https://github.com/cheshmakzanoon-ops/Experiment-2/actions) and review
+[repeated Android CI executions](docs/verification/android-ci-history.md). Earlier results are
 recorded by revision in the [November 26 hardening record](docs/release/PRODUCTION_HARDENING_2026-11-26.md)
 and the earlier [follow-through log](docs/release/PRODUCTION_FOLLOWTHROUGH_2026-11-19.md),
 with earlier results in [Test evidence](docs/release/TEST_EVIDENCE.md). Publisher signing,
@@ -35,6 +37,34 @@ Publisher signing, the final revision's repeated qualification, physical-device 
 store approval remain governed by [Release sign-off](docs/release/RELEASE_SIGNOFF.md).
 
 ## Current development
+
+### Keeping work safe
+
+- When an autosave is available, **Save as copy** puts a separate artwork in the gallery and
+  leaves the open canvas alone. ArtFlow checks the copied document before removing the original
+  recovery snapshot. The new copy gets its own thumbnail and shareable PNG on its first save.
+- **Decide later** leaves recovery protected. Explicit saves and autosaves stay paused.
+  Return to **Review autosave** before leaving with new edits. Replacing unsaved edits or deleting
+  the recovery snapshot requires confirmation.
+- Gallery creation validates canvas dimensions, DPI and device memory before inserting an artwork.
+  A failed creation keeps the draft for correction. Search limits bulk actions to visible artworks.
+- A new saved document retires its old gallery images before publishing the manifest. If rendering
+  is interrupted, open and save the artwork to rebuild any missing previews. The gallery cannot
+  share the previous version's PNG as the new save.
+
+### Painting, import and export
+
+- Canvas crop, rotation, flip and resize move saved selection masks along with the paint.
+  Slot edits participate in undo and redo. Ordinary preview redraws skip selection compression.
+- Photo insertion keeps straight-alpha detail at native size. Large reductions average coverage
+  across the source footprint to retain thin strokes. Android may first subsample oversized photos.
+- Animated PNG and PNG sequence exports preserve the artwork profile and requested DPI.
+  GIF and MP4 convert to sRGB. Encoders prepare frames individually. The rendered source frames
+  still occupy memory, and animation length and pixel limits still apply.
+- Save file and Gallery hold the requested export open across Android destination and permission
+  prompts. A later export can reuse the filename without changing an in-flight copy.
+
+### Earlier revisions
 
 The [November 26 hardening](docs/release/PRODUCTION_HARDENING_2026-11-26.md) protects referenced
 artwork and older recovery snapshots, preserves physical paint through selected transforms,
@@ -85,7 +115,7 @@ backup, codec, and CI hardening from [PR #40](https://github.com/cheshmakzanoon-
 | --- | --- |
 | Painting | Pressure/tilt response, smoothing, textured and dual brushes, wet pickup, eraser, smudge, clone/heal, fill, gradients, symmetry, and perspective assistance. Imported brush settings have varying rendering coverage. |
 | Layers | Raster layers, blending, nested groups, clipping, independent masks, adjustment/filter layers, selections, transforms, multi-selection, persistent links, and undo/redo. Link selected layers in the Layers panel; use Whole-layer transform in Tool options for linked masks. |
-| Storage | Version-7 documents, checksum-first legacy migration, atomic manifests, immutable raster generations, autosave/recovery, independent duplication, and gallery management. |
+| Storage | Version-8 documents with physical paint planes, checksum-first legacy migration, atomic manifests, immutable raster generations, autosave recovery, independent duplication and gallery management. |
 | Portable artworks | Native packages contain layers, frames, masks, document settings, custom grains, and font dependency metadata. Optional font content fingerprints identify same-name substitutions; imported saved pixels remain intact when a font is missing, different or unverified. Third-party font binaries are not automatically redistributed. |
 | Text | Editable text, platform/imported fonts, wrapping, alignment, letter/word spacing, styling, and consistent Unicode 17 grapheme boundaries across supported Android versions. Font coverage and shaping remain platform-dependent. Pixel transforms, crop, and canvas resize can rasterize text; full affine vector typography remains unfinished. |
 | Color | sRGB and Display P3 documents, conversion/tagging, palettes, harmonies, and an approximate fixed-ink CMYK preview. This is not printer-profile-managed CMYK editing. |
@@ -101,8 +131,8 @@ backup, codec, and CI hardening from [PR #40](https://github.com/cheshmakzanoon-
   Dirty regions, copy-on-write snapshots, caches, and bounded undo reduce work and memory.
 - **Display:** [`ArtFlowCanvasView`](app/src/main/java/com/artflow/studio/presentation/ui/components/canvas/ArtFlowCanvasView.kt)
   creates a GLES2 context; `OpenGLCanvasRenderer` presents the CPU-composited image. The active
-  `TileCache` stores per-tile arrays with LRU eviction and assembles requested regions. Tiles
-  covering the current request remain retained, so one large request can exceed its cache budget.
+  `TileCache` evicts older tiles before filling the cache. Oversized reads assemble the requested
+  region in batches. Output pixels and temporary rendering buffers use additional memory.
 - **Storage:** [`ProjectStorage`](app/src/main/java/com/artflow/studio/data/local/ProjectStorage.kt)
   publishes a manifest after its raster generations are durable. Recovery protection is independent
   of whether its dialog is visible. Packages have separate bounded archive handling. Import and
@@ -138,7 +168,7 @@ backup, codec, and CI hardening from [PR #40](https://github.com/cheshmakzanoon-
   Each changed pointer drag of layer opacity or mask density/feather uses one undo step, including
   the canvas opacity overlay. Cancellation keeps the last accepted value and seals that step;
   separate fast drags stay separate, while ordinary opacity keyboard repeats still coalesce.
-  Adding a saved selection must fit both memory and document-storage limits. Rejection leaves
+  Adding or transforming saved selections must fit both memory and document-storage limits. Rejection leaves
   existing slots unchanged. Readable older documents keep their compressed saved selections,
   subject to the device's memory limit, and those slots
   can still be removed. See the [selection memory boundaries](docs/verification/selection-memory.md)
