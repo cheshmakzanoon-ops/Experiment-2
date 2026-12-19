@@ -18,6 +18,7 @@ import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsDisplayed
@@ -148,6 +149,7 @@ class StudioChromeAccessibilityTest {
         }
     }
 
+    @OptIn(ExperimentalTestApi::class)
     @Test
     fun focusedSlidersRespectBrushRangesForKeyboardAndAccessibilityActions() {
         showSidebar(height = 400, largeTargets = false)
