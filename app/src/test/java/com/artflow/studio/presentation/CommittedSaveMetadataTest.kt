@@ -182,21 +182,35 @@ class CommittedSaveMetadataTest {
         }
 
     @Test
-    fun failedGalleryRefreshReleasesThePinnedPackageWithoutReplacingThePreviousExport() =
+    fun failedGalleryRefreshReleasesThePinnedPackageWithoutReplacingThePreviousExport() = failedGalleryWriteAndRetry(refresh = true)
+
+    @Test
+    fun databaseFailureDuringNativeExportKeepsThePreviousFileAndAllowsImmediateRetry() = failedGalleryWriteAndRetry(refresh = false)
+
+    private class GalleryWriteFailure : RuntimeException("Internal database details")
+
+    private fun failedGalleryWriteAndRetry(refresh: Boolean) =
         runTest {
             Dispatchers.setMain(UnconfinedTestDispatcher(testScheduler))
-            val fixture = Fixture(temporary.newFolder("failed-refresh"))
+            val fixture = Fixture(temporary.newFolder("failed-gallery-write"))
             try {
                 fixture.open()
                 val previousBytes = byteArrayOf(3, 1, 4, 1, 5)
                 val previous = fixture.storage.saveExport(PROJECT, "Pinned.artflow", previousBytes)
                 val options = ExportOptions(ExportFormat.ARTFLOW, fileName = "Pinned")
-                fixture.onRefresh = { throw IOException("Could not refresh the gallery") }
+                if (refresh) {
+                    fixture.onRefresh = { throw IOException("Could not refresh the gallery") }
+                } else {
+                    // Room reports storage errors as unchecked exceptions rather than IOExceptions.
+                    fixture.onUpdate = { throw GalleryWriteFailure() }
+                }
                 fixture.viewModel.export(options)
                 val failed = await { fixture.viewModel.exportState.first { it is ExportUiState.Failed } }
-                assertEquals("Could not refresh the gallery", (failed as ExportUiState.Failed).message)
+                val message = if (refresh) "Could not refresh the gallery" else "Export failed. Check available storage and try again."
+                assertEquals(message, (failed as ExportUiState.Failed).message)
                 assertArrayEquals(previousBytes, previous.readBytes())
 
+                fixture.onUpdate = {}
                 fixture.onRefresh = {}
                 fixture.editWhileSaving()
                 fixture.viewModel.export(options)
@@ -356,6 +370,7 @@ class CommittedSaveMetadataTest {
         val canvas = CanvasRepositoryImpl(storage)
         private var row = Project(PROJECT, "Saved artwork", "", null, 8, 6, 72, 1, 1)
         var published: Project? = null
+        var onUpdate: () -> Unit = {}
         var onRefresh: suspend () -> Unit = {}
         private val projects =
             object : ProjectRepository by mock(ProjectRepository::class.java) {
@@ -365,6 +380,7 @@ class CommittedSaveMetadataTest {
                 }
 
                 override suspend fun updateSavedArtwork(project: Project): Project {
+                    onUpdate()
                     published = project
                     row = project
                     return project

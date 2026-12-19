@@ -203,6 +203,8 @@ internal class CanvasExportController(
         }
     }
 
+    // The editor must leave Running even when a database, codec or provider raises an unchecked exception.
+    @Suppress("TooGenericExceptionCaught")
     private fun run(
         projectId: Long,
         failureMessage: String,
@@ -225,13 +227,7 @@ internal class CanvasExportController(
                 } catch (cancelled: CancellationException) {
                     publish(projectId, request, ExportUiState.Idle)
                     throw cancelled
-                } catch (error: IOException) {
-                    fail(projectId, request, error, failureMessage)
-                } catch (error: IllegalArgumentException) {
-                    fail(projectId, request, error, failureMessage)
-                } catch (error: IllegalStateException) {
-                    fail(projectId, request, error, failureMessage)
-                } catch (error: SecurityException) {
+                } catch (error: Exception) {
                     fail(projectId, request, error, failureMessage)
                 }
             }
@@ -257,6 +253,11 @@ internal class CanvasExportController(
         message: String,
     ) {
         Timber.e(error, message)
-        publish(projectId, request, ExportUiState.Failed(error.message ?: message))
+        val detail =
+            when (error) {
+                is IOException, is IllegalArgumentException, is IllegalStateException, is SecurityException -> error.message ?: message
+                else -> "$message. Check available storage and try again."
+            }
+        publish(projectId, request, ExportUiState.Failed(detail))
     }
 }
