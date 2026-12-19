@@ -2932,7 +2932,7 @@ class CanvasRepositoryImpl
                         }.toMutableList()
                 }
             val documentChanged = currentProjectId != project || frameList !== liveFrames || editRevision != revision
-            if (documentChanged || activeFrame != snapshot.activeFrame) return false
+            if (documentChanged || activeFrame != snapshot.activeFrame || activeSelection !== snapshot.selection) return false
             if (activeStrokes.isNotEmpty() || pendingEdits.isNotEmpty()) return false
             pushUndo()
             frameList = transformed
