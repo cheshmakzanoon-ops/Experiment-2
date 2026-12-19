@@ -9,7 +9,8 @@ CPU painting/compositing engine supplies artwork to
 an OpenGL ES 2.0 display surface. It includes pressure-sensitive brushes, layers and masks,
 selections and transforms, animation, reference images, and 3D texture painting.
 
-**Release status** — engineering candidate. For the current branch, check the exact commit in
+**Release status** — engineering candidate. The [December 19 handoff](docs/release/PRODUCTION_HARDENING_2026-12-19.md)
+records the changes, test results and outstanding work for PR #50. For the current branch, check the exact commit in
 [Actions](https://github.com/cheshmakzanoon-ops/Experiment-2/actions) and review
 [repeated Android CI executions](docs/verification/android-ci-history.md). Earlier results are
 recorded by revision in the [November 26 hardening record](docs/release/PRODUCTION_HARDENING_2026-11-26.md)
