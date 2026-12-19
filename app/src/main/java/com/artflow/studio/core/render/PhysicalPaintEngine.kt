@@ -468,6 +468,30 @@ class PhysicalPaintPlane(
             y: Int,
         ): Int = (y % TILE_SIZE) * TILE_SIZE + (x % TILE_SIZE)
 
+        /** Check a packaged plane against its document before publishing the import, without allocating any tiles. */
+        internal fun requireMatchingDimensions(
+            bytes: ByteArray,
+            width: Int,
+            height: Int,
+        ) {
+            DataInputStream(GZIPInputStream(ByteArrayInputStream(bytes))).use { it.readDimensions(width, height) }
+        }
+
+        private fun DataInputStream.readDimensions(
+            expectedWidth: Int?,
+            expectedHeight: Int?,
+        ): Pair<Int, Int> {
+            require(readInt() == BINARY_MAGIC) { "Invalid physical paint plane header" }
+            require(readInt() == BINARY_VERSION) { "Unsupported physical paint plane version" }
+            val width = readInt()
+            val height = readInt()
+            require(width in 1..8192 && height in 1..8192) { "Invalid physical paint dimensions" }
+            require(width == (expectedWidth ?: width) && height == (expectedHeight ?: height)) {
+                "Physical paint dimensions do not match the artwork. Try another saved copy."
+            }
+            return width to height
+        }
+
         fun decodeBinary(
             bytes: ByteArray,
             expectedWidth: Int? = null,
@@ -476,15 +500,8 @@ class PhysicalPaintPlane(
         ): PhysicalPaintPlane {
             GZIPInputStream(ByteArrayInputStream(bytes)).use { gzip ->
                 DataInputStream(gzip).use { data ->
-                    require(data.readInt() == BINARY_MAGIC) { "Invalid physical paint plane header" }
-                    require(data.readInt() == BINARY_VERSION) { "Unsupported physical paint plane version" }
-                    val width = data.readInt()
-                    val height = data.readInt()
+                    val (width, height) = data.readDimensions(expectedWidth, expectedHeight)
                     val tileCount = data.readInt()
-                    require(width in 1..8192 && height in 1..8192) { "Invalid physical paint dimensions" }
-                    require(width == (expectedWidth ?: width) && height == (expectedHeight ?: height)) {
-                        "Physical paint dimensions do not match the artwork"
-                    }
                     val columns = (width + TILE_SIZE - 1) / TILE_SIZE
                     val rows = (height + TILE_SIZE - 1) / TILE_SIZE
                     require(tileCount in 0..minOf(maxTiles, MAX_TILES, columns * rows)) { "Physical paint tile count exceeds budget" }

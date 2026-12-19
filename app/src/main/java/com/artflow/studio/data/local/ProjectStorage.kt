@@ -2,6 +2,7 @@ package com.artflow.studio.data.local
 
 import android.content.Context
 import com.artflow.studio.core.render.CustomGrains
+import com.artflow.studio.core.render.PhysicalPaintPlane
 import com.artflow.studio.data.export.ArtflowPackage
 import com.artflow.studio.data.export.StagedImport
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -706,7 +707,7 @@ class ProjectStorage
                         }
                         writeAtomically(documentFile(projectId)) { it.write(manifest) }
                         val document = decodeDocument(documentFile(projectId), projectId)
-                        referencedFiles(document).forEach { requireNotNull(readRaster(projectId, it)) }
+                        validateImportedAssets(projectId, document)
                         restoreGrainsAndAuditDependencies(dependenciesBytes, grainEntries, document, admittedImport)
                         completed = true
                         document
@@ -768,7 +769,7 @@ class ProjectStorage
                         }
                         writeAtomically(documentFile(projectId)) { it.write(manifest) }
                         val document = decodeDocument(documentFile(projectId), projectId)
-                        referencedFiles(document).forEach { requireNotNull(readRaster(projectId, it)) }
+                        validateImportedAssets(projectId, document)
                         val (missingFonts, missingGrains) =
                             restoreGrainsAndAuditDependencies(dependenciesBytes, grainEntries, document, admittedImport)
                         completed = true
@@ -784,6 +785,22 @@ class ProjectStorage
                     }
                 }
             }
+
+        private suspend fun validateImportedAssets(
+            projectId: Long,
+            document: CanvasDocument,
+        ) {
+            // Early v8 writers could resize the color layer but leave its physical plane at the old size.
+            val paintFiles =
+                document
+                    .resolvedFrames()
+                    .flatMap { it.layers }
+                    .mapNotNullTo(mutableSetOf()) { it.physicalPaintFile }
+            referencedFiles(document).forEach { path ->
+                val bytes = requireNotNull(readRaster(projectId, path))
+                if (path in paintFiles) PhysicalPaintPlane.requireMatchingDimensions(bytes, document.width, document.height)
+            }
+        }
 
         /** The same texture owner crosses file installation and repository publication. */
         internal fun beginGrainImport(): GrainStorage.ImportTransaction = GrainStorage.ImportTransaction()
