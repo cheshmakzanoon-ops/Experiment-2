@@ -2965,10 +2965,11 @@ class CanvasRepositoryImpl
                 if (activeStrokes.isNotEmpty() || pendingEdits.isNotEmpty()) return@withState false
                 val revision = editRevision
                 val liveFrames = frameList
-                val frames = currentSnapshot().frames
+                val snapshot = currentSnapshot()
                 val settings = renderSettings()
-                val content = withContext(Dispatchers.Default) { contentBounds(frames, settings) } ?: return@withState false
+                val content = withContext(Dispatchers.Default) { contentBounds(snapshot.frames, settings) } ?: return@withState false
                 if (frameList !== liveFrames || editRevision != revision) return@withState false
+                if (activeFrame != snapshot.activeFrame || activeSelection !== snapshot.selection) return@withState false
                 cropCanvas(content)
             }
 
