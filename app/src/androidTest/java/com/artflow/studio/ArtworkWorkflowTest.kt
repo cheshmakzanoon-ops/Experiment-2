@@ -129,6 +129,19 @@ class ArtworkWorkflowTest {
                 compose.onNodeWithText(name).performClick()
                 awaitCanvas(scenario)
                 assertTrue(appears("Autosave found", 15_000))
+                // Make this fixture unavailable after discovery. A failed read must leave the
+                // dialog open and the other choices available without leaving the canvas.
+                val autosave = storage.autosaveFile(id)
+                val held = File(autosave.parentFile, "held-autosave")
+                assertTrue(autosave.renameTo(held))
+                try {
+                    compose.onNodeWithText("Recover").performScrollTo().performClick()
+                    val message = InstrumentationRegistry.getInstrumentation().targetContext.getString(R.string.recovery_unavailable)
+                    assertTrue(appears(message, 15_000))
+                    compose.onNodeWithText("Autosave found").assertIsDisplayed()
+                } finally {
+                    assertTrue(held.renameTo(autosave))
+                }
                 compose.onNodeWithText("Save as copy").performScrollTo().performClick()
                 compose.waitUntil(15_000) { compose.onAllNodesWithText("Autosave found").fetchSemanticsNodes().isEmpty() }
                 val copy = runBlocking { projects.getAllProjects().first().single { it.name == recoveredName } }

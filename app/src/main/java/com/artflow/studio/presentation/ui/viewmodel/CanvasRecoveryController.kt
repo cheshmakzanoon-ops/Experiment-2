@@ -10,6 +10,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+internal enum class RecoveryFailure { INCOMPLETE, UNAVAILABLE, COPY_SAVED }
+
 /**
  * Authoritative recovery state machine for the active canvas session.
  *
@@ -34,6 +36,8 @@ class CanvasRecoveryController(
     private var operation: Job? = null
     private val resolving = MutableStateFlow(false)
     val busy = resolving.asStateFlow()
+    private val problem = MutableStateFlow<RecoveryFailure?>(null)
+    internal val failure = problem.asStateFlow()
     private var backgroundGeneration = 0L
 
     /** Invalidate the old dialog's work before the next project's lookup or file reads suspend. */
@@ -41,6 +45,7 @@ class CanvasRecoveryController(
         session++
         operation?.cancel()
         operation = null
+        problem.value = null
         resolving.value = false
         cancelPendingBackground()
         activeProjectId = projectId
@@ -57,21 +62,31 @@ class CanvasRecoveryController(
         hasUnresolvedRecovery = recoveryAvailable
     }
 
+    private class Attempt(
+        val session: Long,
+        var failure: RecoveryFailure = RecoveryFailure.INCOMPLETE,
+    )
+
     /** Admit one choice at a time, including while Room is still committing a separate copy. */
     private fun resolve(
         projectId: Long,
-        action: suspend (Long) -> Unit,
+        action: suspend (Attempt) -> Unit,
     ) {
         if (projectId == 0L || projectId != activeProjectId) return
         if (!hasUnresolvedRecovery || resolving.value) return
-        val requestSession = session
+        val attempt = Attempt(session)
+        problem.value = null
         resolving.value = true
         operation =
             scope.launch {
                 try {
-                    action(requestSession)
+                    action(attempt)
                 } finally {
-                    if (requestSession == session) resolving.value = false
+                    if (attempt.session == session) {
+                        // An immediate failure can finish before Compose observes the busy state.
+                        if (hasUnresolvedRecovery) problem.value = attempt.failure
+                        resolving.value = false
+                    }
                 }
             }
     }
@@ -79,9 +94,9 @@ class CanvasRecoveryController(
     fun recover(projectId: Long) =
         resolve(projectId) { request ->
             val state = canvasRepository.recoverAutosave(projectId)
-            if (request != session) return@resolve
+            if (request.session != session) return@resolve
             if (state == null) {
-                notify("There was nothing to recover")
+                request.failure = RecoveryFailure.UNAVAILABLE
             } else {
                 hasUnresolvedRecovery = false
                 onStateRecovered(state)
@@ -92,7 +107,7 @@ class CanvasRecoveryController(
     fun discard(projectId: Long) =
         resolve(projectId) { request ->
             canvasRepository.discardRecovery(projectId)
-            if (request != session) return@resolve
+            if (request.session != session) return@resolve
             hasUnresolvedRecovery = false
             onDialogDismissed()
         }
@@ -102,9 +117,11 @@ class CanvasRecoveryController(
         copy: suspend (Long) -> Long,
     ) = resolve(projectId) { request ->
         val copyId = copy(projectId)
-        if (request != session) return@resolve
+        if (request.session != session) return@resolve
+        // The gallery row has committed even if retiring the original autosave now fails.
+        request.failure = RecoveryFailure.COPY_SAVED
         canvasRepository.finishRecoveryCopy(projectId, copyId)
-        if (request != session) return@resolve
+        if (request.session != session) return@resolve
         hasUnresolvedRecovery = false
         onDialogDismissed()
         notify("Autosave saved as a separate artwork in the gallery. Your current canvas is unchanged.")
@@ -113,6 +130,7 @@ class CanvasRecoveryController(
     fun dismiss() {
         // Dismissing only hides the prompt. The recovery stays protected AND reachable: the editor keeps
         // offering it (Quick menu) until the artist recovers or discards it.
+        problem.value = null
     }
 
     fun cancelPendingBackground() {

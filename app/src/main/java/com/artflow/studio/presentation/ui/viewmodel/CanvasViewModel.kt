@@ -268,6 +268,7 @@ class CanvasViewModel
             )
 
         val resolvingRecovery: StateFlow<Boolean> = recoveryController.busy
+        internal val recoveryFailure = recoveryController.failure
 
         /** Creating, renaming, copying, extending and deleting the user's own palettes. */
         val paletteEditor = PaletteEditor(settingsRepository, viewModelScope, editorErrors) { _palettes.value }

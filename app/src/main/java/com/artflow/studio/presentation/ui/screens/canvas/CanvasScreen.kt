@@ -224,6 +224,7 @@ fun CanvasScreen(
     val dirty by viewModel.dirty.collectAsState()
     val saving by viewModel.saving.collectAsState()
     val resolvingRecovery by viewModel.resolvingRecovery.collectAsState()
+    val recoveryFailure by viewModel.recoveryFailure.collectAsState()
     val viewScale by viewModel.viewScale.collectAsState()
     val viewRotation by viewModel.viewRotation.collectAsState()
     val viewOffsetX by viewModel.viewOffsetX.collectAsState()
@@ -569,7 +570,7 @@ fun CanvasScreen(
 
     val ready = uiState as? CanvasUiState.Ready
     LaunchedEffect(ready?.recoveryAvailable) {
-        if (ready?.recoveryAvailable == true) showRecoveryDialog = true
+        showRecoveryDialog = ready?.recoveryAvailable == true
     }
 
     // A new edit, document or export cancels the previous preview and never displays stale bytes.
@@ -1870,70 +1871,40 @@ fun CanvasScreen(
         )
     }
     if (ready?.recoveryAvailable == true && (showRecoveryDialog || resolvingRecovery)) {
+        // A choice can fail. Only dismiss explicitly or when the model clears recoveryAvailable.
         RecoveryDialog(
             dirty = dirty,
             busy = resolvingRecovery,
+            failure = recoveryFailure,
             onDismiss = {
                 viewModel.dismissRecovery()
                 showRecoveryDialog = false
             },
-            onRecover = {
-                viewModel.recoverAutosave()
-                showRecoveryDialog = false
-            },
-            onCopy = {
-                viewModel.saveRecoveryCopy()
-                showRecoveryDialog = false
-            },
-            onDiscard = {
-                viewModel.discardRecovery()
-                showRecoveryDialog = false
-            },
+            onRecover = viewModel::recoverAutosave,
+            onCopy = viewModel::saveRecoveryCopy,
+            onDiscard = viewModel::discardRecovery,
         )
     }
 
     if (showExitConfirm) {
-        val protected = ready?.recoveryAvailable == true
-        AlertDialog(
-            onDismissRequest = { if (!saving) showExitConfirm = false },
-            title = { Text(stringResource(R.string.canvasscreen_save_changes)) },
-            text = {
-                val message = if (protected) R.string.recovery_exit_notice else R.string.canvasscreen_this_project_has_unsaved_changes
-                Text(stringResource(message))
+        CanvasExitDialog(
+            protected = ready?.recoveryAvailable == true,
+            saving = saving,
+            onDismiss = { showExitConfirm = false },
+            onReview = {
+                showExitConfirm = false
+                showRecoveryDialog = true
             },
-            confirmButton = {
-                TextButton(enabled = !saving, onClick = {
-                    if (protected) {
-                        showExitConfirm = false
-                        showRecoveryDialog = true
-                    } else {
-                        viewModel.save {
-                            showExitConfirm = false
-                            onNavigateBack()
-                        }
-                    }
-                }) {
-                    Text(
-                        when {
-                            saving -> stringResource(R.string.canvas_finishing)
-                            protected -> stringResource(R.string.recovery_review)
-                            else -> stringResource(R.string.canvas_save_and_leave)
-                        },
-                    )
+            onSave = {
+                viewModel.save {
+                    showExitConfirm = false
+                    onNavigateBack()
                 }
             },
-            dismissButton = {
-                FlowRow {
-                    TextButton(
-                        enabled = !saving,
-                        onClick = { showExitConfirm = false },
-                    ) { Text(stringResource(R.string.canvasscreen_stay)) }
-                    TextButton(enabled = !saving, onClick = {
-                        viewModel.discardChanges {
-                            showExitConfirm = false
-                            onNavigateBack()
-                        }
-                    }) { Text(stringResource(R.string.canvasscreen_discard_and_leave)) }
+            onDiscard = {
+                viewModel.discardChanges {
+                    showExitConfirm = false
+                    onNavigateBack()
                 }
             },
         )
