@@ -1,6 +1,7 @@
 package com.artflow.studio.presentation.ui.screens.gallery
 
 import android.content.Context
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHostState
 import androidx.lifecycle.viewModelScope
 import com.artflow.studio.R
@@ -131,6 +132,76 @@ class GalleryShareTest {
             assertEquals(SAVE_FIRST, snackbar.currentSnackbarData?.visuals?.message)
             snackbar.currentSnackbarData?.dismiss()
             operation.await()
+        }
+
+    @Test
+    fun mixedBatchOnlySharesAfterExplicitConsentAndCleansUpOnDismissal() =
+        runTest {
+            val directory = temporary.newFolder("exports")
+            for (confirm in listOf(false, true)) {
+                val staged = ShareExportFiles.create(directory, "Ink.png") { it.write(7) }
+                val viewModel = viewModel()
+                `when`(viewModel.shareablePng(project(1))).thenReturn(staged)
+                val context = context()
+                `when`(context.getString(R.string.gallery_share_partial, 1, 2)).thenReturn("1 of 2")
+                `when`(context.getString(R.string.gallery_share_saved)).thenReturn("Share saved")
+                val snackbar = SnackbarHostState()
+                val launched = mutableListOf<List<File>>()
+                val operation =
+                    async {
+                        shareProjects(viewModel, listOf(project(1), project(2)), context, snackbar) { _, files ->
+                            launched.add(files.toList())
+                        }
+                    }
+                runCurrent()
+                val prompt = requireNotNull(snackbar.currentSnackbarData)
+                assertEquals("1 of 2", prompt.visuals.message)
+                assertEquals("Share saved", prompt.visuals.actionLabel)
+                assertEquals(SnackbarDuration.Long, prompt.visuals.duration)
+                assertTrue(prompt.visuals.withDismissAction)
+                assertTrue(launched.isEmpty())
+                assertTrue(staged.isFile)
+
+                // A timeout and the dismiss button both complete with SnackbarResult.Dismissed.
+                if (confirm) prompt.performAction() else prompt.dismiss()
+                operation.await()
+                assertNull(snackbar.currentSnackbarData)
+                if (confirm) {
+                    assertEquals(listOf(listOf(staged)), launched)
+                    assertArrayEquals(byteArrayOf(7), staged.readBytes())
+                } else {
+                    assertTrue(launched.isEmpty())
+                    assertFalse(requireNotNull(staged.parentFile).exists())
+                }
+            }
+        }
+
+    @Test
+    fun cancellingMixedBatchWhileAwaitingConsentReleasesEveryCopy() =
+        runTest {
+            val directory = temporary.newFolder("exports")
+            val files =
+                listOf("A.png", "B.png").map { name ->
+                    ShareExportFiles.create(directory, name) { it.write(1) }
+                }
+            val viewModel = viewModel()
+            `when`(viewModel.shareablePng(project(1))).thenReturn(files.first())
+            `when`(viewModel.shareablePng(project(3))).thenReturn(files.last())
+            val context = context()
+            `when`(context.getString(R.string.gallery_share_partial, 2, 3)).thenReturn("2 of 3")
+            `when`(context.getString(R.string.gallery_share_saved)).thenReturn("Share saved")
+            val snackbar = SnackbarHostState()
+            val operation =
+                async {
+                    shareProjects(viewModel, (1L..3L).map(::project), context, snackbar) { _, _ ->
+                        error("A cancelled selection cannot be shared")
+                    }
+                }
+            runCurrent()
+            assertEquals("2 of 3", snackbar.currentSnackbarData?.visuals?.message)
+            operation.cancelAndJoin()
+            assertNull(snackbar.currentSnackbarData)
+            assertTrue(directory.listFiles()!!.isEmpty())
         }
 
     @Test

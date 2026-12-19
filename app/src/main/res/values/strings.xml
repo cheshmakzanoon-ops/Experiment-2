@@ -565,7 +565,7 @@
     <string name="galleryscreen_procreate_too_large">This Procreate canvas is too large for this device</string>
     <string name="galleryscreen_file_could_not_be_read">That file could not be read, or it is too large</string>
     <string name="galleryscreen_image_could_not_be_opened">That image could not be opened</string>
-    <string name="galleryscreen_open_artwork_to_share">Open the artwork once so it can be shared</string>
+    <string name="galleryscreen_open_artwork_to_share">Open and save the artwork first.</string>
     <string name="cameracapture_photo_could_not_be_read">The photo could not be read</string>
     <string name="cameracapture_no_camera_app">No camera app is available on this device</string>
     <string name="paletteimports_no_readable_colours">That file has no colours ArtFlow can read (ASE, GIMP, hex or ArtFlow palettes)</string>
