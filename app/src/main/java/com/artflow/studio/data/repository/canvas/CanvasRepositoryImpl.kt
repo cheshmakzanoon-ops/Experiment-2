@@ -461,11 +461,12 @@ class CanvasRepositoryImpl
             requireCanvasMemory(document.width, document.height)
             val rasterCount =
                 frames.sumOf { frame ->
-                    frame.layers.sumOf { listOfNotNull(it.rasterFile, it.maskFile, it.physicalPaintFile).size }
+                    frame.layers.sumOf { listOfNotNull(it.rasterFile, it.maskFile).size }
                 }
             require(rasterBudget.allows(document.width, document.height, rasterCount)) {
                 "This artwork needs more memory than this device provides"
             }
+            val physical = PhysicalRasterAdmission(rasterBudget, document.width, document.height, rasterCount)
             rasterBudget.requireSavedSelectionsFit(document.width, document.height, document.savedSelections.size)
             // Decode the complete admitted selection set before publishing any live document state.
             // Invalid legacy slots are ignored as before; their declared count still reserves memory.
@@ -488,7 +489,7 @@ class CanvasRepositoryImpl
                                 frame.layers
                                     .sortedBy { it.index }
                                     .map { layer ->
-                                        toLayerData(projectId, layer).also { data ->
+                                        toLayerData(projectId, layer, physical).also { data ->
                                             listOfNotNull(data.raster, data.mask).forEach { buffer ->
                                                 require(
                                                     buffer.width == document.width && buffer.height == document.height,
@@ -566,6 +567,7 @@ class CanvasRepositoryImpl
         private suspend fun toLayerData(
             projectId: Long,
             layer: Layer,
+            physical: PhysicalRasterAdmission,
         ): LayerData {
             val data =
                 LayerData(
@@ -602,7 +604,7 @@ class CanvasRepositoryImpl
             data.raster = loadRaster(projectId, layer.rasterFile)
             data.text = layer.textContent
             data.mask = loadRaster(projectId, layer.maskFile)
-            data.physicalPlane = loadPhysicalPlane(projectId, layer.physicalPaintFile)
+            data.physicalPlane = loadPhysicalPlane(projectId, layer.physicalPaintFile, physical)
             data.rasterFile = layer.rasterFile
             data.maskFile = layer.maskFile
             data.physicalPaintFile = layer.physicalPaintFile
@@ -612,10 +614,11 @@ class CanvasRepositoryImpl
         private suspend fun loadPhysicalPlane(
             projectId: Long,
             path: String?,
+            physical: PhysicalRasterAdmission,
         ): PhysicalPaintPlane? {
             val bytes = storage.readRaster(projectId, path) ?: return null
             return withContext(Dispatchers.Default) {
-                PhysicalPaintPlane.decodeBinary(bytes)
+                physical.decode(bytes)
             }
         }
 
@@ -2880,11 +2883,11 @@ class CanvasRepositoryImpl
                 snapshot.frames.sumOf { frame ->
                     frame.layers.sumOf { layer ->
                         (if (layer.raster != null || layer.strokes.isNotEmpty() || layer.text != null) 1L else 0L) +
-                            (if (layer.mask != null) 1L else 0L) +
-                            (if (layer.physicalPlane?.isEmpty() == false) 1L else 0L)
+                            (if (layer.mask != null) 1L else 0L)
                     }
                 }
             rasterBudget.requireFits(width, height, planes.toInt())
+            val physical = PhysicalRasterAdmission(rasterBudget, width, height, planes.toInt())
             val required = width.toLong() * height * 4L * (planes + 6L)
             require(
                 required <= Runtime.getRuntime().maxMemory() * 3 / 5,
@@ -2921,7 +2924,7 @@ class CanvasRepositoryImpl
                                             result.physicalPlane =
                                                 layer.physicalPlane?.takeIf { !it.isEmpty() }?.let { plane ->
                                                     val moved = transform(plane.toPackedPixels(), false)
-                                                    PhysicalPaintPlane.fromPackedPixels(moved).takeIf { next -> !next.isEmpty() }
+                                                    physical.unpack(moved).takeIf { next -> !next.isEmpty() }
                                                 }
                                             result.physicalPaintFile = null
                                             result.physicalPlaneOwned = true

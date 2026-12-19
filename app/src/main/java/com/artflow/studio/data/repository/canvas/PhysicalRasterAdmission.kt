@@ -1,0 +1,34 @@
+package com.artflow.studio.data.repository.canvas
+
+import com.artflow.studio.core.pixels.PixelBuffer
+import com.artflow.studio.core.render.PhysicalPaintPlane
+
+/**
+ * One document load or canvas transform reserves all colour and mask planes up front. Each
+ * physical tile then needs three complete float arrays, including padding on partial edge tiles.
+ * Round each layer up independently, as subsequent edit admission does. The limit is checked
+ * before decoding a plane or allocating the next tile of a resampled one.
+ */
+internal class PhysicalRasterAdmission(
+    budget: CanvasRasterBudget,
+    private val width: Int,
+    private val height: Int,
+    colorPlanes: Int,
+) {
+    private val planeBytes = width.toLong() * height * Int.SIZE_BYTES
+    private var remainingPlanes = budget.heapBytes / 3 / planeBytes - colorPlanes
+
+    private fun tileLimit(): Int = (remainingPlanes * planeBytes / TILE_BYTES).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+
+    fun decode(bytes: ByteArray): PhysicalPaintPlane = PhysicalPaintPlane.decodeBinary(bytes, width, height, tileLimit()).also(::account)
+
+    fun unpack(pixels: PixelBuffer): PhysicalPaintPlane = PhysicalPaintPlane.fromPackedPixels(pixels, tileLimit()).also(::account)
+
+    private fun account(plane: PhysicalPaintPlane) {
+        remainingPlanes -= (plane.estimatedBytes() + planeBytes - 1) / planeBytes
+    }
+
+    private companion object {
+        const val TILE_BYTES = PhysicalPaintPlane.TILE_PIXELS * 3L * Float.SIZE_BYTES
+    }
+}

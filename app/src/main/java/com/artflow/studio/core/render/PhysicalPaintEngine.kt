@@ -74,6 +74,7 @@ class PhysicalPaintPlane(
         packed: PixelBuffer,
         tx: Int,
         ty: Int,
+        maxTiles: Int,
     ) {
         var tile: Tile? = null
         forEachCell(tileKey(tx, ty)) { i, x, y ->
@@ -85,7 +86,11 @@ class PhysicalPaintPlane(
             // Resampling noise around flat relief (one level either side) is flat, not a ridge.
             val height = if (kotlin.math.abs(relief) <= ZERO_RELIEF_BAND) 0f else relief
             if (wet >= HALF_LEVEL || height != 0f || pigment >= HALF_LEVEL) {
-                val target = tile ?: obtainTile(tx, ty).also { tile = it }
+                val target =
+                    tile ?: run {
+                        require(tiles.size < maxTiles) { "Physical paint exceeds the available memory. Reduce the canvas size." }
+                        obtainTile(tx, ty).also { tile = it }
+                    }
                 target.wetness[i] = wet.coerceIn(0f, 1f)
                 target.impastoHeight[i] = height.coerceIn(-1f, 1f)
                 target.pigmentLoad[i] = pigment.coerceIn(0f, 1f)
@@ -426,12 +431,15 @@ class PhysicalPaintPlane(
          * a moved or scaled layer fades rather than gaining paint, and only tiles that still carry
          * state are allocated.
          */
-        fun fromPackedPixels(packed: PixelBuffer): PhysicalPaintPlane {
+        fun fromPackedPixels(
+            packed: PixelBuffer,
+            maxTiles: Int = MAX_TILES,
+        ): PhysicalPaintPlane {
             val plane = PhysicalPaintPlane(packed.width, packed.height)
             val tilesX = (packed.width + TILE_SIZE - 1) / TILE_SIZE
             val tilesY = (packed.height + TILE_SIZE - 1) / TILE_SIZE
             for (ty in 0 until tilesY) {
-                for (tx in 0 until tilesX) plane.absorbPackedTile(packed, tx, ty)
+                for (tx in 0 until tilesX) plane.absorbPackedTile(packed, tx, ty, maxTiles)
             }
             return plane
         }
@@ -446,7 +454,12 @@ class PhysicalPaintPlane(
             y: Int,
         ): Int = (y % TILE_SIZE) * TILE_SIZE + (x % TILE_SIZE)
 
-        fun decodeBinary(bytes: ByteArray): PhysicalPaintPlane {
+        fun decodeBinary(
+            bytes: ByteArray,
+            expectedWidth: Int? = null,
+            expectedHeight: Int? = null,
+            maxTiles: Int = MAX_TILES,
+        ): PhysicalPaintPlane {
             GZIPInputStream(ByteArrayInputStream(bytes)).use { gzip ->
                 DataInputStream(gzip).use { data ->
                     require(data.readInt() == BINARY_MAGIC) { "Invalid physical paint plane header" }
@@ -455,14 +468,20 @@ class PhysicalPaintPlane(
                     val height = data.readInt()
                     val tileCount = data.readInt()
                     require(width in 1..8192 && height in 1..8192) { "Invalid physical paint dimensions" }
-                    require(tileCount in 0..MAX_TILES) { "Physical paint tile count exceeds budget" }
+                    require(width == (expectedWidth ?: width) && height == (expectedHeight ?: height)) {
+                        "Physical paint dimensions do not match the artwork"
+                    }
+                    val columns = (width + TILE_SIZE - 1) / TILE_SIZE
+                    val rows = (height + TILE_SIZE - 1) / TILE_SIZE
+                    require(tileCount in 0..minOf(maxTiles, MAX_TILES, columns * rows)) { "Physical paint tile count exceeds budget" }
                     val plane = PhysicalPaintPlane(width, height)
                     repeat(tileCount) {
                         val tx = data.readInt()
                         val ty = data.readInt()
-                        require(tx in 0 until (width + TILE_SIZE - 1) / TILE_SIZE && ty in 0 until (height + TILE_SIZE - 1) / TILE_SIZE) {
+                        require(tx in 0 until columns && ty in 0 until rows) {
                             "Physical paint tile lies outside the plane"
                         }
+                        require(tileKey(tx, ty) !in plane.tiles) { "Duplicate physical paint tile" }
                         val tile = plane.obtainTile(tx, ty)
                         for (i in 0 until TILE_PIXELS) {
                             tile.wetness[i] = data.readUnsignedByte() / 255f
@@ -470,6 +489,7 @@ class PhysicalPaintPlane(
                             tile.pigmentLoad[i] = data.readUnsignedByte() / 255f
                         }
                     }
+                    require(data.read() == -1) { "Unexpected trailing physical paint data" }
                     return plane
                 }
             }
