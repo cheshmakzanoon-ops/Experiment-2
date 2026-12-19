@@ -32,7 +32,7 @@ object ApngEncoder {
     ) {
         require(delaysMs.isNotEmpty() && loops >= 0) { "Invalid animation timing" }
         val output = DataOutputStream(destination)
-        PngCodec.writeHeader(output, width, height, dpi, profile)
+        PngCodec.writeHeader(output, width, height, dpi, profile, animated = true)
         writeFrames(output, ints(width, height), delaysMs, loops) { index, emit ->
             checkActive()
             val frame = frameAt(index)

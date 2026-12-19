@@ -42,6 +42,7 @@ object PngCodec {
         height: Int,
         dpi: Int?,
         profile: ColorProfile,
+        animated: Boolean = false,
     ) {
         require(dpi == null || dpi in 1..32_767) { "Invalid PNG resolution" }
         output.write(byteArrayOf(137.toByte(), 80, 78, 71, 13, 10, 26, 10))
@@ -52,7 +53,7 @@ object PngCodec {
             it.write(byteArrayOf(8, 6, 0, 0, 0))
         }
         chunk(output, "IHDR", header.toByteArray())
-        IccProfile.forProfile(profile)?.let { icc ->
+        IccProfile.forProfile(profile, compact = animated)?.let { icc ->
             // iCCP: profile name, a NUL, compression method 0, then the zlib-compressed profile.
             val data = ByteArrayOutputStream()
             data.write(profile.label.toByteArray(Charsets.ISO_8859_1))

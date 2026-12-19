@@ -1,16 +1,48 @@
 package com.artflow.studio.core.export
 
 import com.artflow.studio.core.color.ColorProfile
+import com.artflow.studio.core.color.ColorProfiles
+import com.artflow.studio.core.color.KnownIccProfiles
 import com.artflow.studio.core.pixels.PixelBuffer
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.awt.color.ICC_Profile
+import java.awt.color.ICC_ProfileRGB
+import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.util.zip.CRC32
+import java.util.zip.InflaterInputStream
+import kotlin.math.roundToInt
 import kotlin.random.Random
 
 class ApngMetadataRegressionTest {
+    @Test
+    fun streamedWideGamutHeaderFitsTheInitialAnimationProbeWithEveryChannelLevelIntact() {
+        val out = ByteArrayOutputStream()
+        ApngEncoder.write(out, 256, 1, listOf(33, 67), 0, 300, ColorProfile.DISPLAY_P3, {}) { PixelBuffer(256, 1) }
+        val chunks = chunks(out.toByteArray())
+        val prefix = chunks.takeWhile { it.first != "IDAT" }
+        assertEquals(listOf("IHDR", "iCCP", "pHYs", "acTL", "fcTL"), prefix.map { it.first })
+        // FFmpeg 7 probes only 2048 bytes before its still-PNG reader claims the stream.
+        val firstData = 8 + prefix.sumOf { 12 + it.second.size } + 8
+        assertTrue("First IDAT header ends at $firstData", firstData <= 2048)
+        val data = prefix.single { it.first == "iCCP" }.second
+        val offset = data.indexOf(0) + 2
+        val profile = InflaterInputStream(data.inputStream(offset, data.size - offset)).use { it.readBytes() }
+        assertEquals(ColorProfile.DISPLAY_P3, KnownIccProfiles.recognize(profile))
+        val rgb = ICC_Profile.getInstance(profile) as ICC_ProfileRGB
+        for (channel in 0..2) {
+            val curve = rgb.getTRC(channel)
+            assertEquals(0, curve.lastIndex % 255)
+            for (level in 0..255) {
+                val actual = curve[level * curve.lastIndex / 255].toInt() and 0xFFFF
+                assertEquals((ColorProfiles.toLinear(level / 255f) * 65535f).roundToInt(), actual)
+            }
+        }
+    }
+
     @Test
     fun pngCodecResolutionSurvivesAnimationWrapping() {
         val frames =
