@@ -14,9 +14,19 @@ internal class PhysicalRasterAdmission(
     private val width: Int,
     private val height: Int,
     colorPlanes: Int,
+    reserveTransformWorkspace: Boolean = false,
 ) {
     private val planeBytes = width.toLong() * height * Int.SIZE_BYTES
     private var remainingPlanes = budget.heapBytes / 3 / planeBytes - colorPlanes
+
+    init {
+        if (reserveTransformWorkspace) {
+            // The edit and its six intermediate ARGB surfaces share the 60% working limit.
+            val workingPlanes = budget.heapBytes / 5 * 3 / planeBytes
+            remainingPlanes = minOf(remainingPlanes, workingPlanes - TRANSFORM_SCRATCH_PLANES - colorPlanes)
+            require(remainingPlanes >= 0) { "This transformation needs more memory than this device provides" }
+        }
+    }
 
     private fun tileLimit(): Int = (remainingPlanes * planeBytes / TILE_BYTES).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
 
@@ -30,5 +40,6 @@ internal class PhysicalRasterAdmission(
 
     private companion object {
         const val TILE_BYTES = PhysicalPaintPlane.TILE_PIXELS * 3L * Float.SIZE_BYTES
+        const val TRANSFORM_SCRATCH_PLANES = 6
     }
 }

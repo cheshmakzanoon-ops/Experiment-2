@@ -43,6 +43,16 @@ class PhysicalRasterAdmissionTest {
     }
 
     @Test
+    fun resamplingReservesScratchSpaceAlongsideAllThreePhysicalChannels() {
+        val budget = CanvasRasterBudget(3_276_800L)
+        val pixels = PixelBuffer.filled(256, 256, -1)
+        val load = PhysicalRasterAdmission(budget, 256, 256, colorPlanes = 1)
+        assertEquals(16, load.unpack(pixels).allocatedTileCount())
+        val transform = PhysicalRasterAdmission(budget, 256, 256, colorPlanes = 1, reserveTransformWorkspace = true)
+        assertTrue(runCatching { transform.unpack(pixels) }.exceptionOrNull() is IllegalArgumentException)
+    }
+
+    @Test
     fun malformedSparsePlanesAreRejectedIncludingTheirCompressedTrailer() {
         val duplicate =
             ByteArrayOutputStream()

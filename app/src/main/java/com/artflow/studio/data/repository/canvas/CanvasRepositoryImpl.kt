@@ -2899,11 +2899,7 @@ class CanvasRepositoryImpl
                     }
                 }
             rasterBudget.requireFits(width, height, planes.toInt())
-            val physical = PhysicalRasterAdmission(rasterBudget, width, height, planes.toInt())
-            val required = width.toLong() * height * 4L * (planes + 6L)
-            require(
-                required <= Runtime.getRuntime().maxMemory() * 3 / 5,
-            ) { "This transformation needs more memory than this device provides" }
+            val physical = PhysicalRasterAdmission(rasterBudget, width, height, planes.toInt(), reserveTransformWorkspace = true)
             // Selections store coverage in alpha. New margins are unselected, unlike layer masks.
             val movedSelections =
                 withContext(Dispatchers.Default) {
