@@ -4433,13 +4433,22 @@ class CanvasRepositoryImpl
         // Undo / redo
         // -----------------------------------------------------------------------------------------
 
-        override fun undo(): Boolean {
+        override fun undo(): Boolean = undo(requireRedo = false)
+
+        override fun undoForShapeEdit(): Boolean = undo(requireRedo = true)
+
+        private fun undo(requireRedo: Boolean): Boolean {
+            if (undoStack.isEmpty()) return false
+            val current = currentSnapshot()
+            // Trimming prefers the newest redo, but a single state larger than the whole
+            // allowance would be discarded too. A cancelled shape edit would then lose its stroke.
+            if (requireRedo && historyBufferBytes(sequenceOf(current)) > rasterBudget.historyBytes) return false
             layerParameterGesture = null
             opacityRun = null
-            val snapshot = undoStack.removeLastOrNull() ?: return false
+            val snapshot = undoStack.removeLast()
             historyMark++
             historyPosition--
-            redoStack.addLast(currentSnapshot())
+            redoStack.addLast(current)
             restore(snapshot)
             trimHistory(redoStack)
             dirty = true
@@ -4493,21 +4502,19 @@ class CanvasRepositoryImpl
             }
         }
 
-        private fun historyBufferBytes(): Long {
+        private fun historyBufferBytes(snapshots: Sequence<Snapshot> = sequenceOf(undoStack, redoStack).flatten()): Long {
             val accounting = CanvasBufferAccounting()
-            sequenceOf(undoStack, redoStack)
-                .flatten()
-                .forEach { snapshot ->
-                    accounting.includeSelection(snapshot.selection)
-                    snapshot.savedSelections.forEach(accounting::includeSelection)
-                    snapshot.frames.forEach { frame ->
-                        frame.layers.forEach { layer ->
-                            accounting.includeRaster(layer.raster)
-                            accounting.includeRaster(layer.mask)
-                            accounting.includePhysical(layer.physicalPlane)
-                        }
+            snapshots.forEach { snapshot ->
+                accounting.includeSelection(snapshot.selection)
+                snapshot.savedSelections.forEach(accounting::includeSelection)
+                snapshot.frames.forEach { frame ->
+                    frame.layers.forEach { layer ->
+                        accounting.includeRaster(layer.raster)
+                        accounting.includeRaster(layer.mask)
+                        accounting.includePhysical(layer.physicalPlane)
                     }
                 }
+            }
             return accounting.bytes
         }
 

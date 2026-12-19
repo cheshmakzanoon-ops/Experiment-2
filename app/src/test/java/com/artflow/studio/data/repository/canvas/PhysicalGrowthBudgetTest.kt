@@ -77,6 +77,29 @@ class PhysicalGrowthBudgetTest {
         }
 
     @Test
+    fun temporaryShapeUndoRequiresEnoughHistoryForTheOriginalWetStroke() =
+        runTest {
+            openPainted(PixelBuffer.filled(128, 128, RED))
+            repository.addFrame(duplicateCurrent = false)
+            val layer = repository.getActiveLayerId()
+            val patch = PixelBuffer(128, 128).apply { pixels[0] = RED }
+            assertTrue(repository.setLayerPixels(layer, patch, "Paint"))
+            // Two distinct planes fit the 160 KiB history cap. One 48 KiB wet tile takes
+            // the current state over that limit while still fitting the open document budget.
+            assertTrue(repository.undoForShapeEdit())
+            assertTrue(repository.redo())
+            assertTrue(repository.rewetPhysicalLayer(layer))
+            val history = repository.historyMark
+            val original = physicalPixels(layer)
+            assertNotNull(original)
+            assertFalse(repository.undoForShapeEdit())
+            assertEquals(history, repository.historyMark)
+            assertArrayEquals(original, physicalPixels(layer))
+            assertTrue(repository.undo())
+            assertFalse(repository.redo())
+        }
+
+    @Test
     fun aPhysicalStrokeAtThePlaneLimitCannotPublishColorOrRelief() =
         runTest {
             openPainted(PixelBuffer.filled(128, 128, RED))

@@ -886,6 +886,9 @@ interface CanvasRepository {
     /** Undo the most recent operation. Returns true when something was undone. */
     fun undo(): Boolean
 
+    /** A shape drag removes the previous stroke temporarily. It must be possible to put it back. */
+    fun undoForShapeEdit(): Boolean = undo()
+
     /** Redo the most recently undone operation. */
     fun redo(): Boolean
 

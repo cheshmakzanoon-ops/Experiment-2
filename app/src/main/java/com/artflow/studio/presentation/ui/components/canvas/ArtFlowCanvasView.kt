@@ -2821,8 +2821,9 @@ class ArtFlowCanvasView
             if (shapeStrokeOpen) {
                 canvasRepository.cancelStroke(currentStrokeId)
             } else {
-                if (!edit.isLatest() || !canvasRepository.undo()) {
+                if (!edit.isLatest() || !canvasRepository.undoForShapeEdit()) {
                     draggedNode = -1
+                    onStatusMessage?.invoke("The shape can no longer be adjusted. The original stroke is unchanged.")
                     return dismissShapeEdit()
                 }
                 shapeRollback = ShapeRollback(previewEditContext(), canvasRepository.historyMark)
