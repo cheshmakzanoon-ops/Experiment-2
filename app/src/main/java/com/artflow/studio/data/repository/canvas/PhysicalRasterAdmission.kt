@@ -30,6 +30,12 @@ internal class PhysicalRasterAdmission(
 
     private fun tileLimit(): Int = (remainingPlanes * planeBytes / TILE_BYTES).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
 
+    /** A stroke or re-wet operation gets a private target. Reject additional tiles before allocating them. */
+    fun editTarget(original: PhysicalPaintPlane?): PhysicalPaintPlane {
+        val limit = tileLimit()
+        return original?.copy(limit) ?: PhysicalPaintPlane(width, height, limit)
+    }
+
     fun decode(bytes: ByteArray): PhysicalPaintPlane = PhysicalPaintPlane.decodeBinary(bytes, width, height, tileLimit()).also(::account)
 
     fun unpack(pixels: PixelBuffer): PhysicalPaintPlane = PhysicalPaintPlane.fromPackedPixels(pixels, tileLimit()).also(::account)

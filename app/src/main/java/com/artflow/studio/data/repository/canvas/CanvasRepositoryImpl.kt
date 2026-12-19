@@ -657,6 +657,8 @@ class CanvasRepositoryImpl
         private suspend fun captureSave(projectId: Long): SaveSnapshot =
             withState {
                 check(projectId == currentProjectId && frameList.isNotEmpty()) { "The requested artwork is no longer open" }
+                // Never publish a primary or recovery manifest beyond this device's reopen budget.
+                rasterBudget.requireFits(canvasWidth, canvasHeight, rasterPlanes(allLayers()))
                 SaveSnapshot(projectId, editRevision, currentSnapshot(), renderSettings(), nextLayerId, trackedMs.get(), seamlessTileMode)
             }
 
@@ -934,7 +936,12 @@ class CanvasRepositoryImpl
             cacheableStrokes.remove(strokeId)
             val prepared = strokeCopies.remove(strokeId)
             try {
+                editRejectionReason = null
                 commitStroke(strokeId, prepared)
+            } catch (_: PhysicalPaintPlane.TileLimitException) {
+                // Only the provisional colour and physical copies have been painted.
+                editRejectionReason = CanvasRasterBudget.EDIT_LIMIT_MESSAGE
+                emitAsync(CanvasInvalidationEvent.Full)
             } finally {
                 // A copy the commit used has already finished, so cancelling it changes nothing.
                 prepared?.job?.cancel()
@@ -984,12 +991,7 @@ class CanvasRepositoryImpl
             val area =
                 IntBounds(max(0, reach.left), max(0, reach.top), min(canvasWidth - 1, reach.right), min(canvasHeight - 1, reach.bottom))
             val isPhysicalStroke = !destination.isMask && !isEraser && brushParams.physicalMode != PhysicalPaintMode.NONE
-            val targetPhysicalPlane =
-                if (isPhysicalStroke) {
-                    layer.physicalPlane?.copy() ?: PhysicalPaintPlane(canvasWidth, canvasHeight)
-                } else {
-                    null
-                }
+            val targetPhysicalPlane = if (isPhysicalStroke) physicalEditTarget(layer) else null
             // A live stroke already holds its dabs: the commit lays them down instead of redrawing.
             val lives = synchronized(liveLock) { liveStrokes.remove(strokeId) }
             val live =
@@ -1556,6 +1558,7 @@ class CanvasRepositoryImpl
                 val height = canvasHeight
                 val targets = members.map { checkNotNull(layerById(it.id)) }
                 requireRasterTargets(targets)
+                val physical = physicalReplacementBudget(targets)
                 markRastersShared()
                 val frozen = targets.map { it.snapshotCopy() }
                 // Prepare every layer and mask before changing live artwork or history.
@@ -1572,7 +1575,7 @@ class CanvasRepositoryImpl
                                 sourcePlane?.let {
                                     val moved =
                                         LayerTransform.apply(it.toPackedPixels(), parameters, checkActive = { ensureActive() })
-                                    PhysicalPaintPlane.fromPackedPixels(moved).takeIf { next -> !next.isEmpty() }
+                                    physical.unpack(moved).takeIf { next -> !next.isEmpty() }
                                 }
                             val samePixels = sourceLayer.strokes.isEmpty() && source.pixels.contentEquals(pixels.pixels)
                             val sameMask = if (sourceMask == null) mask == null else sourceMask.pixels.contentEquals(mask?.pixels)
@@ -4636,6 +4639,16 @@ class CanvasRepositoryImpl
          */
         private fun physicalPlaneEquivalents(layer: LayerData): Int = physicalPlaneEquivalents(layer.physicalPlane)
 
+        // Replaced wet paint is credited exactly once. Other layers and frames, pending first
+        // strokes, and each output colour raster must still fit when the document is reopened.
+        private fun physicalReplacementBudget(targets: List<LayerData>): PhysicalRasterAdmission {
+            val retained = retainedRasterPlanes() + newRasterPlanes(targets) - targets.sumOf { physicalPlaneEquivalents(it) }
+            return PhysicalRasterAdmission(rasterBudget, canvasWidth, canvasHeight, retained)
+        }
+
+        private fun physicalEditTarget(layer: LayerData): PhysicalPaintPlane =
+            physicalReplacementBudget(listOf(layer)).editTarget(layer.physicalPlane)
+
         private fun physicalPlaneEquivalents(plane: PhysicalPaintPlane?): Int {
             val bytes = plane?.estimatedBytes() ?: return 0
             val colourPlane = canvasWidth.toLong() * canvasHeight * Int.SIZE_BYTES
@@ -4933,9 +4946,9 @@ class CanvasRepositoryImpl
                 val layer = currentLayers().firstOrNull { it.id == layerId } ?: return@withState false
                 if (!layer.canPaint()) return@withState false
                 val raster = layer.raster ?: return@withState false
-                pushUndo()
-                val nextPlane = layer.physicalPlane?.copy() ?: PhysicalPaintPlane(canvasWidth, canvasHeight)
+                val nextPlane = physicalEditTarget(layer)
                 nextPlane.rewetPaintedPixels(raster, amount)
+                pushUndo()
                 layer.physicalPlane = nextPlane
                 layer.physicalPaintFile = null
                 layer.physicalPlaneOwned = true

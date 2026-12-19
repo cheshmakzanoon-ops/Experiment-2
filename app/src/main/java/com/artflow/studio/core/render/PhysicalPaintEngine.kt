@@ -27,9 +27,16 @@ import kotlin.math.sqrt
 class PhysicalPaintPlane(
     val width: Int,
     val height: Int,
+    private val maxTiles: Int,
 ) {
+    constructor(width: Int, height: Int) : this(width, height, MAX_TILES)
+
+    internal class TileLimitException :
+        IllegalArgumentException("Physical paint exceeds the available memory. Reduce the canvas size or remove layers.")
+
     init {
         require(width > 0 && height > 0) { "PhysicalPaintPlane dimensions must be positive" }
+        require(maxTiles >= 0) { "Physical paint tile limit must be non-negative" }
     }
 
     internal class Tile {
@@ -347,8 +354,11 @@ class PhysicalPaintPlane(
         }
     }
 
-    fun copy(): PhysicalPaintPlane {
-        val clone = PhysicalPaintPlane(width, height)
+    fun copy(): PhysicalPaintPlane = copy(MAX_TILES)
+
+    internal fun copy(maxTiles: Int): PhysicalPaintPlane {
+        if (tiles.size > maxTiles) throw TileLimitException()
+        val clone = PhysicalPaintPlane(width, height, maxTiles)
         for ((key, tile) in tiles) {
             val copyTile = Tile()
             tile.wetness.copyInto(copyTile.wetness)
@@ -365,7 +375,11 @@ class PhysicalPaintPlane(
     internal fun obtainTile(
         tx: Int,
         ty: Int,
-    ): Tile = tiles.getOrPut(tileKey(tx, ty)) { Tile() }
+    ): Tile =
+        tiles.getOrPut(tileKey(tx, ty)) {
+            if (tiles.size >= maxTiles) throw TileLimitException()
+            Tile()
+        }
 
     /** Compact GZIP-compressed sparse binary encoding for `.artflow` v8 persistence. */
     fun encodeBinary(): ByteArray {
