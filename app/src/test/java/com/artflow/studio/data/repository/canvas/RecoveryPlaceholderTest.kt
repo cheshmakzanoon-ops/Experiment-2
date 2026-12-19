@@ -79,14 +79,23 @@ class RecoveryPlaceholderTest {
 
     @After
     fun stop() {
-        editor.viewModelScope.cancel()
         repository.dispose()
         Dispatchers.resetMain()
     }
 
+    // Stop the editor's recurring timers before runTest drains the shared virtual clock.
+    private fun withEditor(block: suspend () -> Unit) =
+        runTest {
+            try {
+                block()
+            } finally {
+                editor.viewModelScope.cancel()
+            }
+        }
+
     @Test
     fun savingACopyCannotAuthorizeSavingOrExportingTheBlankPlaceholder() =
-        runTest {
+        withEditor {
             val primary = prepareLargePrimary()
             openPrompt()
             editor.saveRecoveryCopy()
@@ -117,7 +126,7 @@ class RecoveryPlaceholderTest {
 
     @Test
     fun deletingOnlyTheAutosaveStillRequiresASuccessfulRetryBeforeWriting() =
-        runTest {
+        withEditor {
             val bytes = pixels(1)
             val path = storage.writeRaster(PROJECT, 1, 1, bytes)
             storage.saveDocument(PROJECT, document(listOf(Layer(1, "Saved", 0, rasterFile = path))))
@@ -142,7 +151,7 @@ class RecoveryPlaceholderTest {
 
     @Test
     fun decidingLaterLeavesRecoveryReviewableAndAnExplicitRecoveryEnablesSaving() =
-        runTest {
+        withEditor {
             prepareLargePrimary()
             openPrompt()
             editor.dismissRecovery()
@@ -160,7 +169,7 @@ class RecoveryPlaceholderTest {
 
     @Test
     fun anArtworkWithOnlyItsFirstAutosaveCanStillUseTheOriginalAfterCopying() =
-        runTest {
+        withEditor {
             storage.saveAutosave(PROJECT, recovery())
             editor.open(PROJECT)
             assertTrue(ready().recoveryAvailable)
