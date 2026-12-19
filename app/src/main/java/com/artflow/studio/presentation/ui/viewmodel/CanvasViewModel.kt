@@ -1,7 +1,6 @@
 package com.artflow.studio.presentation.ui.viewmodel
 
 import android.content.Intent
-import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.artflow.studio.core.animation.AnimationTimeline
@@ -111,6 +110,8 @@ sealed class ExportUiState {
 
     data class Done(
         val result: ExportResult,
+        // Equal metadata from consecutive same-name exports still represents two distinct results.
+        val requestId: Long = 0L,
     ) : ExportUiState()
 
     data class Failed(
@@ -1589,22 +1590,14 @@ class CanvasViewModel
             }
         }
 
-        fun exportToGallery(result: ExportResult) {
-            viewModelScope.launch(editorErrors) {
-                val path = exporter.publishToGallery(result, project?.name ?: "Artwork")
-                notify(if (path != null) "Saved to the device gallery" else "Could not write to the gallery")
-            }
-        }
+        internal val exportPrompt = exportController.prompt
 
-        fun saveExportToDocument(
-            filePath: String,
-            destination: Uri,
-        ) {
-            viewModelScope.launch(editorErrors) {
-                exporter.writeToDocument(filePath, destination)
-                notify("Saved the exported file to the chosen location")
-            }
-        }
+        fun exportToGallery(
+            result: ExportResult,
+            needsPermission: Boolean,
+        ) = exportController.save(ExportPrompt.Gallery(result, needsPermission), ::notify)
+
+        fun saveExportToDocument(result: ExportResult) = exportController.save(ExportPrompt.Document(result), ::notify)
 
         /** A delayed share/open belongs to this exact completed result, not a later same-name export. */
         suspend fun launchExport(

@@ -204,8 +204,11 @@ class ExportDeviceTest {
             assertArrayEquals(File(image.filePath).readBytes(), shared)
             val target = File(storage.exportsDir(projectId), "chosen.png").apply { writeBytes(byteArrayOf()) }
             val targetUri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", target)
-            exporter.writeToDocument(image.filePath, targetUri)
+            assertTrue(exporter.writeToDocument(image) { targetUri })
             assertArrayEquals(shared, target.readBytes())
+            val sourceUri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", File(image.filePath))
+            assertTrue(runCatching { exporter.writeToDocument(image) { sourceUri } }.isFailure)
+            assertArrayEquals(shared, File(image.filePath).readBytes())
             storage.documentFile(projectId).writeText("private artwork")
             val privateResult = image.copy(filePath = storage.documentFile(projectId).absolutePath)
             assertTrue(runCatching { exporter.launchExport(privateResult, open = false, isCurrent = { true }) {} }.isFailure)
@@ -421,6 +424,22 @@ class ExportDeviceTest {
                 } finally {
                     context.contentResolver.delete(uri, null, null)
                 }
+            }
+
+            // Permission can arrive after another atomic save at exactly the same path.
+            val original = File(png.filePath).readBytes()
+            val replacement = BitmapPixelBridge.toPngBytes(PixelBuffer.filled(64, 32, Color.BLUE))
+            val published =
+                exporter.publishToGallery(png, png.fileName) {
+                    storage.saveExport(projectId, png.fileName, replacement)
+                    true
+                }
+            val pinned = Uri.parse(requireNotNull(published))
+            try {
+                assertArrayEquals(original, context.contentResolver.openInputStream(pinned)!!.use { it.readBytes() })
+                assertArrayEquals(replacement, File(png.filePath).readBytes())
+            } finally {
+                context.contentResolver.delete(pinned, null, null)
             }
         }
 

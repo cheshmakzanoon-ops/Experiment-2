@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.lifecycle.viewModelScope
 import com.artflow.studio.core.export.ExportFormat
 import com.artflow.studio.core.export.ExportOptions
+import com.artflow.studio.core.pixels.PixelBuffer
 import com.artflow.studio.data.export.ArtflowPackage
 import com.artflow.studio.data.export.ArtworkExporter
 import com.artflow.studio.data.export.TimelapseRecorder
@@ -131,6 +132,80 @@ class CommittedSaveMetadataTest {
                 }
                 assertTrue(fixture.canvas.hasUnsavedChanges())
                 assertTrue(fixture.viewModel.dirty.value)
+            } finally {
+                fixture.close()
+                Dispatchers.resetMain()
+            }
+        }
+
+    @Test
+    fun nativeExportPinsItsOwnManifestRastersAndPreviewsBeforeAnotherSaveDuringGalleryRefresh() =
+        runTest {
+            Dispatchers.setMain(UnconfinedTestDispatcher(testScheduler))
+            val fixture = Fixture(temporary.newFolder("interleaved"))
+            val refreshing = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            try {
+                fixture.open()
+                val layer = fixture.canvas.getActiveLayerId()
+                assertTrue(fixture.canvas.setLayerPixels(layer, PixelBuffer.filled(8, 6, RED), "First export"))
+                fixture.onRefresh = { if (refreshing.complete(Unit)) release.await() }
+                fixture.viewModel.export(ExportOptions(ExportFormat.ARTFLOW, fileName = "Pinned"))
+                await { refreshing.await() }
+                val original = fixture.storage.packageFiles(PROJECT)
+                assertTrue(original.containsKey(ProjectStorage.THUMBNAIL_NAME))
+                assertTrue(original.containsKey(ProjectStorage.FLATTENED_NAME))
+
+                // Refresh must not hold the save lock. The second commit replaces the manifest and both previews.
+                fixture.editWhileSaving()
+                fixture.viewModel.save()
+                fixture.awaitSaveFinished()
+                assertEquals(12, requireNotNull(fixture.published).width)
+                assertEquals(12, requireNotNull(fixture.storage.loadDocument(PROJECT)).width)
+                release.complete(Unit)
+
+                val state = await { fixture.viewModel.exportState.first { it is ExportUiState.Done || it is ExportUiState.Failed } }
+                assertTrue(state.toString(), state is ExportUiState.Done)
+                val result = (state as ExportUiState.Done).result
+                assertEquals(8, result.width)
+                assertEquals(6, result.height)
+                ArtflowPackage.openFile(File(result.filePath)).use { opened ->
+                    original.forEach { (path, bytes) -> assertArrayEquals(path, bytes, opened.readBytes(path)) }
+                }
+                assertEquals(12, requireNotNull(fixture.published).width)
+                assertFalse(fixture.canvas.hasUnsavedChanges())
+            } finally {
+                release.complete(Unit)
+                fixture.close()
+                Dispatchers.resetMain()
+            }
+        }
+
+    @Test
+    fun failedGalleryRefreshReleasesThePinnedPackageWithoutReplacingThePreviousExport() =
+        runTest {
+            Dispatchers.setMain(UnconfinedTestDispatcher(testScheduler))
+            val fixture = Fixture(temporary.newFolder("failed-refresh"))
+            try {
+                fixture.open()
+                val previousBytes = byteArrayOf(3, 1, 4, 1, 5)
+                val previous = fixture.storage.saveExport(PROJECT, "Pinned.artflow", previousBytes)
+                val options = ExportOptions(ExportFormat.ARTFLOW, fileName = "Pinned")
+                fixture.onRefresh = { throw IOException("Could not refresh the gallery") }
+                fixture.viewModel.export(options)
+                val failed = await { fixture.viewModel.exportState.first { it is ExportUiState.Failed } }
+                assertEquals("Could not refresh the gallery", (failed as ExportUiState.Failed).message)
+                assertArrayEquals(previousBytes, previous.readBytes())
+
+                fixture.onRefresh = {}
+                fixture.editWhileSaving()
+                fixture.viewModel.export(options)
+                val next = await { fixture.viewModel.exportState.first { it is ExportUiState.Done || it is ExportUiState.Failed } }
+                assertTrue(next.toString(), next is ExportUiState.Done)
+                assertEquals(12, (next as ExportUiState.Done).result.width)
+                ArtflowPackage.openFile(previous).use { opened ->
+                    assertArrayEquals(fixture.storage.documentFile(PROJECT).readBytes(), opened.readBytes(ArtflowPackage.DOCUMENT))
+                }
             } finally {
                 fixture.close()
                 Dispatchers.resetMain()
@@ -281,9 +356,13 @@ class CommittedSaveMetadataTest {
         val canvas = CanvasRepositoryImpl(storage)
         private var row = Project(PROJECT, "Saved artwork", "", null, 8, 6, 72, 1, 1)
         var published: Project? = null
+        var onRefresh: suspend () -> Unit = {}
         private val projects =
             object : ProjectRepository by mock(ProjectRepository::class.java) {
-                override suspend fun getProjectById(projectId: Long): Project? = row.takeIf { it.id == projectId }
+                override suspend fun getProjectById(projectId: Long): Project? {
+                    if (published != null) onRefresh()
+                    return row.takeIf { it.id == projectId }
+                }
 
                 override suspend fun updateSavedArtwork(project: Project): Project {
                     published = project

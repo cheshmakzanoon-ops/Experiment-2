@@ -53,6 +53,8 @@ import kotlinx.coroutines.withContext
 import timber.log.Timber
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
+import java.io.OutputStream
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 import javax.inject.Inject
@@ -410,10 +412,12 @@ class ArtworkExporter
             projectId: Long,
             projectName: String,
             options: ExportOptions,
+            onSnapshotReady: suspend () -> Unit = {},
         ): Result<ExportResult> =
             withContext(Dispatchers.IO) {
                 try {
                     storage.withPackageSnapshot(projectId) { snapshot ->
+                        onSnapshotReady()
                         val fileName = ExportNaming.fileName(projectName, options)
                         val owner = currentCoroutineContext()
                         val file =
@@ -937,10 +941,11 @@ class ArtworkExporter
         // Gallery publishing and sharing
         // -----------------------------------------------------------------------------------------
 
-        /** Publishes only supported image/video formats, removing incomplete MediaStore rows. */
+        /** Hold one descriptor across permission prompts, provider calls and atomic replacements of the export. */
         suspend fun publishToGallery(
             result: ExportResult,
             displayName: String,
+            allow: suspend () -> Boolean = { true },
         ): String? =
             withContext(Dispatchers.IO) {
                 if (!result.format.supportsGallery) return@withContext null
@@ -948,33 +953,26 @@ class ArtworkExporter
                 var inserted: Uri? = null
                 var complete = false
                 try {
-                    val source = storage.exportedFile(result.filePath)
-                    val video = result.format == ExportFormat.MP4
-                    val values =
-                        ContentValues().apply {
-                            put(MediaStore.MediaColumns.DISPLAY_NAME, result.fileName)
-                            put(MediaStore.MediaColumns.MIME_TYPE, result.format.mimeType)
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                                val folder = if (video) Environment.DIRECTORY_MOVIES else Environment.DIRECTORY_PICTURES
-                                put(MediaStore.MediaColumns.RELATIVE_PATH, "$folder/ArtFlow")
-                                put(MediaStore.MediaColumns.IS_PENDING, 1)
+                    val uri =
+                        openExport(result).use { input ->
+                            input.requireAvailable(result)
+                            if (!allow()) return@withContext null
+                            input.requireAvailable(result)
+                            val video = result.format == ExportFormat.MP4
+                            val collection =
+                                if (video) MediaStore.Video.Media.EXTERNAL_CONTENT_URI else MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                            val target =
+                                requireNotNull(resolver.insert(collection, galleryValues(result))) { "Cannot create a gallery item" }
+                            inserted = target
+                            currentCoroutineContext().ensureActive()
+                            requireNotNull(resolver.openOutputStream(target, "w")) { "Cannot open the gallery item" }.use { output ->
+                                input.copyToCancellable(output, result.byteCount)
                             }
+                            target
                         }
-                    val collection =
-                        if (video) {
-                            MediaStore.Video.Media.EXTERNAL_CONTENT_URI
-                        } else {
-                            MediaStore.Images.Media.EXTERNAL_CONTENT_URI
-                        }
-                    val uri = requireNotNull(resolver.insert(collection, values)) { "Cannot create a gallery item" }
-                    inserted = uri
-                    requireNotNull(resolver.openOutputStream(uri, "w")) { "Cannot open the gallery item" }.use { output ->
-                        source.inputStream().use { input -> input.copyToCancellable(output) }
-                    }
                     currentCoroutineContext().ensureActive()
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                        values.clear()
-                        values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                        val values = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
                         check(resolver.update(uri, values, null, null) == 1) { "Cannot finish the gallery item" }
                     }
                     complete = true
@@ -1002,15 +1000,45 @@ class ArtworkExporter
                 }
             }
 
-        /** Copies in bounded chunks, checking for cancellation between them so a cancelled share stops writing at once. */
-        private suspend fun java.io.InputStream.copyToCancellable(output: java.io.OutputStream) {
+        private fun galleryValues(result: ExportResult): ContentValues =
+            ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, result.fileName)
+                put(MediaStore.MediaColumns.MIME_TYPE, result.format.mimeType)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val folder = if (result.format == ExportFormat.MP4) Environment.DIRECTORY_MOVIES else Environment.DIRECTORY_PICTURES
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, "$folder/ArtFlow")
+                    put(MediaStore.MediaColumns.IS_PENDING, 1)
+                }
+            }
+
+        private fun openExport(result: ExportResult): FileInputStream {
+            val file = storage.exportedFile(result.filePath)
+            require(file.name == result.fileName && result.byteCount > 0) { "The exported file is no longer available" }
+            return file.inputStream()
+        }
+
+        private suspend fun FileInputStream.requireAvailable(result: ExportResult) {
+            currentCoroutineContext().ensureActive()
+            require(channel.size() == result.byteCount) { "The exported file changed. Export it again." }
+        }
+
+        /** A truncated source must never be reported as saved or published as a complete MediaStore row. */
+        private suspend fun FileInputStream.copyToCancellable(
+            output: OutputStream,
+            expected: Long,
+        ) {
             val buffer = ByteArray(COPY_CHUNK_BYTES)
+            var copied = 0L
             while (true) {
                 currentCoroutineContext().ensureActive()
                 val read = read(buffer)
                 if (read < 0) break
+                copied += read
+                check(copied <= expected) { "The exported file changed during the copy" }
                 output.write(buffer, 0, read)
             }
+            check(copied == expected) { "The exported file changed during the copy" }
+            output.flush()
         }
 
         private fun galleryFailure(error: Exception): String? {
@@ -1018,18 +1046,28 @@ class ArtworkExporter
             return null
         }
 
-        /** Copies an existing export into the exact destination granted by the system picker. */
+        /** Ask for a destination only once the selected export is open. A cancelled picker writes nothing. */
         suspend fun writeToDocument(
-            filePath: String,
-            destination: Uri,
-        ) = withContext(Dispatchers.IO) {
-            require(destination.scheme == "content") { "Choose a document destination" }
-            val source = storage.exportedFile(filePath)
-            requireNotNull(context.contentResolver.openOutputStream(destination, "wt")) { "Cannot open the chosen file" }.use { output ->
-                source.inputStream().use { input -> input.copyToCancellable(output) }
-                output.flush()
+            result: ExportResult,
+            chooseDestination: suspend () -> Uri?,
+        ): Boolean =
+            withContext(Dispatchers.IO) {
+                openExport(result).use { input ->
+                    input.requireAvailable(result)
+                    val destination = chooseDestination() ?: return@withContext false
+                    require(destination.scheme == "content") { "Choose a document destination" }
+                    if (destination.authority?.substringAfterLast('@') == "${context.packageName}.fileprovider") {
+                        // A provider must not truncate the very file we have open for reading.
+                        val target = File(context.filesDir, requireNotNull(destination.path)).canonicalFile
+                        require(target != File(result.filePath).canonicalFile) { "Choose a different destination" }
+                    }
+                    input.requireAvailable(result)
+                    requireNotNull(context.contentResolver.openOutputStream(destination, "wt")) { "Cannot open the chosen file" }.use {
+                        input.copyToCancellable(it, result.byteCount)
+                    }
+                    true
+                }
             }
-        }
 
         /**
          * Shares or opens a copy owned by this request, without blocking the UI while copying videos.
