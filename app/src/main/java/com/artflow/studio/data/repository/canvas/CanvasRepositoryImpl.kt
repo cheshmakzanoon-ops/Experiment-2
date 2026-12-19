@@ -306,6 +306,12 @@ class CanvasRepositoryImpl
             canvasHeight = height
             canvasDpi = dpi.coerceIn(CanvasOperations.MIN_DPI, CanvasOperations.MAX_DPI)
             colorProfile = ColorProfile.SRGB
+            sampled = null
+            physicalLightAngle = 45f
+            physicalLightElevation = 35f
+            physicalImpastoDepth = 0.5f
+            seamlessTileMode = SeamlessTileMode.NONE
+            previewDamage = null
             trackedMs.set(0L)
             backgroundColor = 0xFFFFFFFF.toInt()
             animationSettings = AnimationSettings()
@@ -496,6 +502,8 @@ class CanvasRepositoryImpl
             canvasHeight = document.height
             canvasDpi = document.dpi
             colorProfile = ColorProfile.from(document.colorProfile)
+            sampled = null
+            previewDamage = null
             trackedMs.set(document.trackedMs)
             backgroundColor = document.backgroundColor
             physicalLightAngle = document.physicalLightAngle
@@ -3648,8 +3656,16 @@ class CanvasRepositoryImpl
             }
 
             fun id(value: Any?) = System.identityHashCode(value)
-            return listOf(layerId, canvasWidth, canvasHeight, id(layers)) +
-                layers.take(index).map { listOf(id(it), id(it.raster), id(it.mask), it.strokes.size) }
+            return listOf(
+                layerId,
+                canvasWidth,
+                canvasHeight,
+                id(layers),
+                physicalLightAngle,
+                physicalLightElevation,
+                physicalImpastoDepth,
+            ) +
+                layers.take(index).map { listOf(id(it), id(it.raster), id(it.mask), id(it.physicalPlane), it.strokes.size) }
         }
 
         private fun takePreviewSnapshot(provisional: Boolean = true): PreviewSnapshot {
@@ -3781,47 +3797,83 @@ class CanvasRepositoryImpl
 
         override suspend fun compositePreviewFrame(): CanvasRepository.PreviewFrame? =
             previewMutex.withLock {
-                val request =
-                    withState {
-                        val damage = previewDamage
-                        previewDamage = PreviewCache.Damage.NONE
-                        val snapshot = takePreviewSnapshot()
-                        PreviewRequest(snapshot, previewKey(snapshot), damage, belowKey(damage?.layers?.singleOrNull()))
-                    }
-                val snapshot = request.snapshot
-                val key = request.key
-                val damage = request.damage
-                withContext(Dispatchers.Default) {
-                    val drawn =
-                        snapshot.strokes.flatMap { stroke ->
-                            val layer = snapshot.layers.firstOrNull { it.id == stroke.layerId }
-                            val symmetry = symmetryFor(layer, snapshot.symmetry)
-                            SymmetryEngine.mirrorStroke(stroke, snapshot.document.width, snapshot.document.height, symmetry)
-                        }
-                    // A local preview where at most the painted layer changed: the layers below it come from the cache.
-                    val split = request.below?.first()
-                    val keepBelow = key != null && damage != null && damage.layers.all { it == split }
-                    try {
-                        previewCache.frame(key, damage, drawn, snapshot.document.width, snapshot.document.height) { region ->
-                            val below = request.below
-                            if (region != null && below != null && keepBelow) {
-                                renderOverBelow(snapshot, region, below)
-                            } else {
-                                belowCache.reset()
-                                renderPreview(if (region == null) snapshot else cropPreview(snapshot, region))
-                            }
-                        }
-                    } catch (_: FullWetPreviewRequired) {
-                        // A cancelled or sealed stroke may lose live ownership while rendering.
-                        // The cropped attempt has only touched private copies; restart the original
-                        // snapshot with full pickup history and replace the whole cached frame.
+                var delivered = false
+                try {
+                    nextPreviewFrame().also { delivered = true }
+                } finally {
+                    // Cancellation can also land while switching dispatchers after damage was consumed.
+                    if (!delivered) {
+                        previewCache.invalidate()
                         belowCache.reset()
-                        previewCache.frame(null, null, drawn, snapshot.document.width, snapshot.document.height) {
-                            renderPreview(snapshot)
-                        }
                     }
                 }
             }
+
+        private suspend fun nextPreviewFrame(): CanvasRepository.PreviewFrame {
+            val request =
+                withState {
+                    val damage = previewDamage
+                    previewDamage = PreviewCache.Damage.NONE
+                    val snapshot = takePreviewSnapshot()
+                    PreviewRequest(snapshot, previewKey(snapshot), damage, belowKey(damage?.layers?.singleOrNull()))
+                }
+            val snapshot = request.snapshot
+            val key = request.key
+            val damage = request.damage
+            return withContext(Dispatchers.Default) {
+                val drawn =
+                    snapshot.strokes.flatMap { stroke ->
+                        val layer = snapshot.layers.firstOrNull { it.id == stroke.layerId }
+                        val symmetry = symmetryFor(layer, snapshot.symmetry)
+                        SymmetryEngine.mirrorStroke(stroke, snapshot.document.width, snapshot.document.height, symmetry)
+                    }
+                // A local preview where at most the painted layer changed: the layers below it come from the cache.
+                val split = request.below?.first()
+                val keepBelow = key != null && damage != null && damage.layers.all { it == split }
+                try {
+                    previewCache.frame(key, damage, drawn, snapshot.document.width, snapshot.document.height) { region ->
+                        val below = request.below
+                        if (region == null) {
+                            belowCache.reset()
+                            renderPreview(snapshot)
+                        } else {
+                            renderWithLightBorder(snapshot, region) { area ->
+                                if (below != null && keepBelow) {
+                                    renderOverBelow(snapshot, area, below)
+                                } else {
+                                    belowCache.reset()
+                                    renderPreview(cropPreview(snapshot, area))
+                                }
+                            }
+                        }
+                    }
+                } catch (_: FullWetPreviewRequired) {
+                    // A cancelled or sealed stroke may lose live ownership while rendering.
+                    // The cropped attempt has only touched private copies; restart the original
+                    // snapshot with full pickup history and replace the whole cached frame.
+                    belowCache.reset()
+                    previewCache.frame(null, null, drawn, snapshot.document.width, snapshot.document.height) {
+                        renderPreview(snapshot)
+                    }
+                }
+            }
+        }
+
+        /** Raking light samples adjacent heights. A crop edge is only a true edge at the document boundary. */
+        private inline fun renderWithLightBorder(
+            snapshot: PreviewSnapshot,
+            region: IntBounds,
+            render: (IntBounds) -> PixelBuffer,
+        ): PixelBuffer {
+            val document = snapshot.document
+            if (document.physicalImpastoDepth <= 0f || snapshot.layers.none { it.physicalPlane != null }) return render(region)
+            val area = region.inflated(1).clamped(document.width, document.height)
+            val pixels = render(area)
+            if (area == region) return pixels
+            return pixels.crop(
+                IntBounds(region.left - area.left, region.top - area.top, region.right - area.left, region.bottom - area.top),
+            )
+        }
 
         private suspend fun renderPreview(
             snapshot: PreviewSnapshot,
@@ -3864,15 +3916,19 @@ class CanvasRepositoryImpl
                 return renderPreview(cropPreview(snapshot, region))
             }
             val document = snapshot.document
+            val lower = snapshot.copy(layers = snapshot.layers.subList(0, split), strokes = emptyList(), selection = null)
+            val context = coroutineContext
             val target =
-                belowCache.read(below, document.width, document.height, region) { area ->
-                    val lower = cropPreview(snapshot.copy(layers = snapshot.layers.subList(0, split), strokes = emptyList()), area)
-                    renderFrozen(
-                        lower.layers,
-                        document.copy(width = area.width, height = area.height),
-                        transparentBackground = true,
-                        origin = area,
-                    )
+                belowCache.read(below, document.width, document.height, region) { tile ->
+                    context.ensureActive()
+                    renderWithLightBorder(lower, tile) { area ->
+                        renderFrozen(
+                            cropPreview(lower, area).layers,
+                            document.copy(width = area.width, height = area.height),
+                            transparentBackground = true,
+                            origin = area,
+                        )
+                    }
                 }
             val upper = cropPreview(snapshot.copy(layers = snapshot.layers.subList(split, snapshot.layers.size)), region)
             val strokesByLayer = upper.strokes.groupBy { it.layerId }
@@ -3895,9 +3951,9 @@ class CanvasRepositoryImpl
                         )
                     },
                     Compositor.Options(
-                        physicalLightAngle = physicalLightAngle,
-                        physicalLightElevation = physicalLightElevation,
-                        physicalImpastoDepth = physicalImpastoDepth,
+                        physicalLightAngle = document.physicalLightAngle,
+                        physicalLightElevation = document.physicalLightElevation,
+                        physicalImpastoDepth = document.physicalImpastoDepth,
                     ),
                 )
             } finally {
