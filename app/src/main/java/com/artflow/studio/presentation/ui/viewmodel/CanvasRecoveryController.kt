@@ -62,7 +62,8 @@ class CanvasRecoveryController(
         projectId: Long,
         action: suspend (Long) -> Unit,
     ) {
-        if (!hasUnresolvedRecovery || resolving.value || projectId == 0L || projectId != activeProjectId) return
+        if (projectId == 0L || projectId != activeProjectId) return
+        if (!hasUnresolvedRecovery || resolving.value) return
         val requestSession = session
         resolving.value = true
         operation =
@@ -122,13 +123,8 @@ class CanvasRecoveryController(
         if (projectId != activeProjectId) return
         val request = backgroundGeneration
         scope.launch {
-            if (hasUnresolvedRecovery ||
-                canvasRepository.hasUnresolvedRecovery(projectId) ||
-                request != backgroundGeneration ||
-                !canvasRepository.hasUnsavedChanges()
-            ) {
-                return@launch
-            }
+            if (hasUnresolvedRecovery || canvasRepository.hasUnresolvedRecovery(projectId)) return@launch
+            if (request != backgroundGeneration || !canvasRepository.hasUnsavedChanges()) return@launch
             // Finish an admitted recovery write even if leaving the editor cancels its scope.
             withContext(NonCancellable) { canvasRepository.autosave(projectId) }
         }

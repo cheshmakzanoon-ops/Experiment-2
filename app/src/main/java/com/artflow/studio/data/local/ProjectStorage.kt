@@ -198,18 +198,22 @@ class ProjectStorage
         private fun sameContents(
             source: File,
             copy: File,
+        ): Boolean =
+            source.inputStream().use { input ->
+                DataInputStream(copy.inputStream()).use { saved -> sameContents(input, saved) }
+            }
+
+        private fun sameContents(
+            input: FileInputStream,
+            copy: DataInputStream,
         ): Boolean {
             val original = ByteArray(DEFAULT_BUFFER_SIZE)
             val saved = ByteArray(DEFAULT_BUFFER_SIZE)
-            source.inputStream().use { input ->
-                DataInputStream(copy.inputStream()).use { output ->
-                    while (true) {
-                        val count = input.read(original)
-                        if (count < 0) return output.read() == -1
-                        output.readFully(saved, 0, count)
-                        if (!original.contentEquals(saved)) return false
-                    }
-                }
+            while (true) {
+                val count = input.read(original)
+                if (count < 0) return copy.read() == -1
+                copy.readFully(saved, 0, count)
+                if (!original.contentEquals(saved)) return false
             }
         }
 
