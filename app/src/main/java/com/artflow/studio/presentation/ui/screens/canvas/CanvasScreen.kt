@@ -330,7 +330,7 @@ fun CanvasScreen(
             }
         }
     }
-    // The reference image is remembered per artwork; the picker grants lasting read access.
+    // The reference image is remembered per artwork when its provider allows lasting access.
     var referenceUri by rememberSaveable(projectId) { mutableStateOf(ReferenceImages.get(appContext, projectId)) }
     var referenceCanvas by rememberSaveable(projectId) { mutableStateOf(false) }
     var pageAssist by rememberSaveable(projectId) { mutableStateOf(false) }
@@ -380,11 +380,8 @@ fun CanvasScreen(
         rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
             if (referenceImportProject == projectId && uri != null) {
                 if (uri.scheme == "content") {
-                    runCatching {
-                        appContext.contentResolver.takePersistableUriPermission(uri, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                    }
+                    ReferenceImages.set(appContext, projectId, uri)
                     referenceUri = uri.toString()
-                    ReferenceImages.set(appContext, projectId, referenceUri)
                     showReference = true
                 } else {
                     viewModel.notify("Choose a reference image from an Android document provider")

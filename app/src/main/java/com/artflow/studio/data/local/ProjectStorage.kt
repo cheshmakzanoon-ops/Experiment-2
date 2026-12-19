@@ -1160,6 +1160,7 @@ class ProjectStorage
 
         fun deleteProjectFiles(projectId: Long) {
             require(projectId > 0) { "Invalid project id" }
+            context.applicationContext?.let { ReferenceImages.set(it, projectId, null) }
             listOf(File(context.filesDir, "projects/$projectId"), File(context.filesDir, "$EXPORTS_DIR/$projectId")).forEach { dir ->
                 StorageFileTree.delete(dir, context.filesDir)
             }
