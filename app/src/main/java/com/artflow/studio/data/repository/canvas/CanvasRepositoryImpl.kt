@@ -746,6 +746,24 @@ class CanvasRepositoryImpl
                 pruneCommittedRasters(projectId)
             }
 
+        override suspend fun finishRecoveryCopy(
+            projectId: Long,
+            copyId: Long,
+        ) = saveMutex.withLock {
+            check(currentProjectId == projectId && projectId in unresolvedRecoveryProjects) { "Recovery is no longer pending" }
+            storage.retireCopiedAutosave(projectId, copyId)
+            unresolvedRecoveryProjects.remove(projectId)
+            pruneCommittedRasters(projectId)
+        }
+
+        override suspend fun discardSessionAutosave(projectId: Long) =
+            saveMutex.withLock {
+                check(currentProjectId == projectId) { "The artwork is no longer open" }
+                if (projectId in unresolvedRecoveryProjects) return@withLock
+                storage.discardAutosave(projectId)
+                pruneCommittedRasters(projectId)
+            }
+
         private suspend fun pruneCommittedRasters(projectId: Long) {
             try {
                 val activeRasters =

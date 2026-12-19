@@ -93,6 +93,15 @@ interface CanvasRepository {
     /** Explicitly discards only the recovery snapshot, never the saved artwork. */
     suspend fun discardRecovery(projectId: Long)
 
+    /** Releases recovery protection only if the new artwork contains this exact snapshot. */
+    suspend fun finishRecoveryCopy(
+        projectId: Long,
+        copyId: Long,
+    )
+
+    /** Discard this session's work on exit, preserving recovery offered when the artwork opened. */
+    suspend fun discardSessionAutosave(projectId: Long)
+
     /** True when there are unsaved changes. */
     fun hasUnsavedChanges(): Boolean
 

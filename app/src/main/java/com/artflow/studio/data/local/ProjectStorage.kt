@@ -14,6 +14,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import timber.log.Timber
 import java.io.ByteArrayInputStream
+import java.io.DataInputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -176,6 +177,41 @@ class ProjectStorage
                     check(!file.exists() || file.delete()) { "Could not discard the recovery snapshot" }
                 }
             }
+
+        /** A Room commit must precede this step. A later autosave must never be cleared by an earlier copy. */
+        internal suspend fun retireCopiedAutosave(
+            projectId: Long,
+            copyId: Long,
+        ) = withContext(ioDispatcher) {
+            require(copyId != projectId)
+            rasterRetentionMutex.withLock {
+                val source = autosaveFile(projectId)
+                val copy = documentFile(copyId)
+                check(source.length() in 1..documentByteLimit && source.length() == copy.length() && sameContents(source, copy)) {
+                    "The autosave has changed. Review it again before saving."
+                }
+                coroutineContext.ensureActive()
+                check(source.delete()) { "The copy was saved, but the original autosave could not be cleared." }
+            }
+        }
+
+        private fun sameContents(
+            source: File,
+            copy: File,
+        ): Boolean {
+            val original = ByteArray(DEFAULT_BUFFER_SIZE)
+            val saved = ByteArray(DEFAULT_BUFFER_SIZE)
+            source.inputStream().use { input ->
+                DataInputStream(copy.inputStream()).use { output ->
+                    while (true) {
+                        val count = input.read(original)
+                        if (count < 0) return output.read() == -1
+                        output.readFully(saved, 0, count)
+                        if (!original.contentEquals(saved)) return false
+                    }
+                }
+            }
+        }
 
         suspend fun loadDocument(projectId: Long): CanvasDocument? =
             withContext(ioDispatcher) {
@@ -831,6 +867,7 @@ class ProjectStorage
         /** Captures a duplication's saved and recovery generations before either can be pruned. */
         private suspend fun <T> withCopySnapshot(
             projectId: Long,
+            recoveryOnly: Boolean,
             block: suspend (CopySnapshot) -> T,
         ): T =
             PackageAssetSnapshots().use { assets ->
@@ -838,8 +875,15 @@ class ProjectStorage
                 try {
                     val snapshot =
                         rasterRetentionMutex.withLock {
-                            val saved = copyManifest(projectId, DOCUMENT_NAME)
-                            val recovery = copyManifest(projectId, AUTOSAVE_NAME)
+                            // A damaged primary is one reason recovery may be the only usable generation.
+                            val autosave = copyManifest(projectId, AUTOSAVE_NAME)
+                            val saved =
+                                if (recoveryOnly) {
+                                    checkNotNull(autosave) { "This autosave is no longer available" }
+                                } else {
+                                    copyManifest(projectId, DOCUMENT_NAME)
+                                }
+                            val recovery = if (recoveryOnly) null else autosave
                             pinned = listOfNotNull(saved, recovery).flatMap { referencedFiles(it.document) }.distinct()
                             pinRasters(projectId, pinned)
                             val sources =
@@ -851,7 +895,9 @@ class ProjectStorage
                                         }
                                         ArtflowPackage.EntrySource(relative) { FileInputStream(file) }
                                     }.toMutableList()
-                            listOf(FLATTENED_NAME, THUMBNAIL_NAME, MODEL_NAME).forEach { name ->
+                            // Previews belong to the primary. Copying them would let Share publish unrelated pixels.
+                            val assetsToCopy = if (recoveryOnly) listOf(MODEL_NAME) else listOf(FLATTENED_NAME, THUMBNAIL_NAME, MODEL_NAME)
+                            assetsToCopy.forEach { name ->
                                 val file = resolve(projectId, name)
                                 if (file.isFile) {
                                     val limit = if (name == MODEL_NAME) MAX_MODEL_BYTES else MAX_RASTER_BYTES
@@ -891,10 +937,23 @@ class ProjectStorage
             sourceId: Long,
             destinationId: Long,
             onDestinationCreated: () -> Unit = {},
+        ): CanvasDocument? = copySnapshot(sourceId, destinationId, false, onDestinationCreated)
+
+        internal suspend fun copyRecovery(
+            sourceId: Long,
+            destinationId: Long,
+            onDestinationCreated: () -> Unit = {},
+        ): CanvasDocument = checkNotNull(copySnapshot(sourceId, destinationId, true, onDestinationCreated))
+
+        private suspend fun copySnapshot(
+            sourceId: Long,
+            destinationId: Long,
+            recoveryOnly: Boolean,
+            onDestinationCreated: () -> Unit,
         ): CanvasDocument? =
             withContext(ioDispatcher) {
                 require(sourceId > 0 && destinationId > 0 && sourceId != destinationId) { "Invalid project copy" }
-                withCopySnapshot(sourceId) { snapshot ->
+                withCopySnapshot(sourceId, recoveryOnly) { snapshot ->
                     val destination = ownedPath("projects/$destinationId")
                     check(
                         !Files.exists(destination.toPath(), LinkOption.NOFOLLOW_LINKS),

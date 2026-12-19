@@ -29,7 +29,9 @@ import androidx.test.espresso.matcher.RootMatchers.isDialog
 import androidx.test.espresso.matcher.ViewMatchers
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import com.artflow.studio.core.pixels.PixelBuffer
 import com.artflow.studio.data.local.ProjectStorage
+import com.artflow.studio.domain.model.Project
 import com.artflow.studio.domain.model.settings.ThemeMode
 import com.artflow.studio.domain.repository.ProjectRepository
 import com.artflow.studio.domain.repository.canvas.CanvasRepository
@@ -76,6 +78,82 @@ class ArtworkWorkflowTest {
     @Before
     fun setup() {
         hilt.inject()
+    }
+
+    @Test
+    fun recoveryCopyAndDiscardAndLeavePreserveBothGalleryArtworks() {
+        val originalSettings = runBlocking { settings.settings.first() }
+        val name = "Recovery-${System.nanoTime()}"
+        val recoveredName = "$name (recovered)"
+        val failures = mutableListOf<Throwable>()
+        try {
+            val id =
+                runBlocking {
+                    settings.update { it.copy(seenOnboarding = true, stylusOnly = false, autosaveEnabled = false) }
+                    val now = System.currentTimeMillis()
+                    val projectId = projects.saveProject(Project(0, name, "", null, 64, 64, 72, now, now))
+                    canvas.loadOrCreate(projectId, 64, 64, 72)
+                    canvas.saveCanvas(projectId)
+                    val layer = canvas.addLayer("Recovered paint")
+                    val raster = PixelBuffer(64, 64).apply { pixels.fill(0xFF318B78.toInt()) }
+                    assertTrue(canvas.setLayerPixels(layer.id, raster, "Paint"))
+                    canvas.autosave(projectId)
+                    projectId
+                }
+            val original = storage.documentFile(id).readBytes()
+            val recovery = storage.autosaveFile(id).readBytes()
+            val recoveredPixels = pixels()
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                awaitGallery()
+                compose.onNodeWithText(name).performClick()
+                awaitCanvas(scenario)
+                compose.onNodeWithText("Discard autosave").performScrollTo().performClick()
+                compose.onNodeWithText("Go back").performClick()
+                compose.onNodeWithText("Decide later").performClick()
+                paint(scenario, 0.45f)
+                compose.waitUntil(15_000) { runBlocking(Dispatchers.Main) { canvas.hasUnsavedChanges() } }
+                compose.onNodeWithText("Gallery").performClick()
+                compose.onNodeWithText("Review autosave").performClick()
+                compose.onNodeWithText("Recover").performScrollTo().performClick()
+                compose.onNodeWithText("Replace edits").assertExists()
+                compose.onNodeWithText("Go back").performClick()
+                compose.onNodeWithText("Decide later").performClick()
+                compose.onNodeWithText("Gallery").performClick()
+                compose.onNodeWithText("Discard and leave").performClick()
+                awaitGallery()
+                assertArrayEquals(recovery, storage.autosaveFile(id).readBytes())
+
+                compose.onNodeWithText(name).performClick()
+                awaitCanvas(scenario)
+                compose.onNodeWithText("Save as copy").performScrollTo().performClick()
+                compose.waitUntil(15_000) { compose.onAllNodesWithText("Autosave found").fetchSemanticsNodes().isEmpty() }
+                val copy = runBlocking { projects.getAllProjects().first().single { it.name == recoveredName } }
+                assertEquals(2, copy.layerCount)
+                assertNull(copy.thumbnailPath)
+                assertArrayEquals(recovery, storage.documentFile(copy.id).readBytes())
+                assertArrayEquals(original, storage.documentFile(id).readBytes())
+                assertFalse(storage.autosaveFile(id).exists())
+                assertFalse(recoveredPixels.contentEquals(pixels()))
+                compose.onNodeWithText("Gallery").performClick()
+                awaitGallery()
+                compose.onNodeWithText(recoveredName).performClick()
+                awaitCanvas(scenario)
+                compose.onNodeWithText("Autosave found").assertDoesNotExist()
+                assertArrayEquals(recoveredPixels, pixels())
+            }
+        } catch (failure: Throwable) {
+            failures.add(failure)
+        }
+        runCatching {
+            runBlocking {
+                projects.getAllProjects().first().filter { it.name == name || it.name == recoveredName }.forEach {
+                    projects.deleteProjectById(it.id)
+                    storage.deleteProjectFiles(it.id)
+                }
+            }
+        }.onFailure(failures::add)
+        runCatching { runBlocking { settings.update { originalSettings } } }.onFailure(failures::add)
+        throwFailures(failures)
     }
 
     @Test

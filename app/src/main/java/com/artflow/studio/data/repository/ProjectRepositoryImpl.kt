@@ -76,7 +76,14 @@ class ProjectRepositoryImpl
             return projectDao.insertProject(project.copy(id = highestStoredId + 1))
         }
 
-        override suspend fun duplicateProject(projectId: Long): Long {
+        override suspend fun duplicateProject(projectId: Long): Long = copyArtwork(projectId, recoveryOnly = false)
+
+        override suspend fun copyRecovery(projectId: Long): Long = copyArtwork(projectId, recoveryOnly = true)
+
+        private suspend fun copyArtwork(
+            projectId: Long,
+            recoveryOnly: Boolean,
+        ): Long {
             var copiedId: Long? = null
             var completed = false
             return completeWithCleanup(
@@ -88,7 +95,7 @@ class ProjectRepositoryImpl
                             val copy =
                                 source.copy(
                                     id = 0,
-                                    name = "${source.name} copy",
+                                    name = if (recoveryOnly) "${source.name} (recovered)" else "${source.name} copy",
                                     filePath = "",
                                     thumbnailPath = null,
                                     createdAt = now,
@@ -99,7 +106,12 @@ class ProjectRepositoryImpl
                             check(!withContext(Dispatchers.IO) { storage.projectDirectoryExists(destinationId) }) {
                                 "The destination already contains project data"
                             }
-                            val document = storage.copyProject(projectId, destinationId) { copiedId = destinationId }
+                            val document =
+                                if (recoveryOnly) {
+                                    storage.copyRecovery(projectId, destinationId) { copiedId = destinationId }
+                                } else {
+                                    storage.copyProject(projectId, destinationId) { copiedId = destinationId }
+                                }
                             projectDao.updateProject(
                                 copy.copy(
                                     id = destinationId,
@@ -108,6 +120,9 @@ class ProjectRepositoryImpl
                                     width = document?.width ?: source.width,
                                     height = document?.height ?: source.height,
                                     dpi = document?.dpi ?: source.dpi,
+                                    layerCount =
+                                        document?.let { it.resolvedFrames()[it.resolvedActiveFrameIndex()].layers.size }
+                                            ?: source.layerCount,
                                 ),
                             )
                             destinationId

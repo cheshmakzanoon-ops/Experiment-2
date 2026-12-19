@@ -268,6 +268,8 @@ class CanvasViewModel
                 },
             )
 
+        val resolvingRecovery: StateFlow<Boolean> = recoveryController.busy
+
         /** Creating, renaming, copying, extending and deleting the user's own palettes. */
         val paletteEditor = PaletteEditor(settingsRepository, viewModelScope, editorErrors) { _palettes.value }
 
@@ -1467,22 +1469,31 @@ class CanvasViewModel
         }
 
         fun discardChanges(onDiscarded: () -> Unit) {
-            if (_saving.value) return
+            val projectId = currentProjectId
+            if (_saving.value || resolvingRecovery.value || projectId == 0L) return
+            _saving.value = true
             allowAutosave = false
+            recoveryController.cancelPendingBackground()
+            val opening = loadJob
             viewModelScope.launch(editorErrors) {
                 try {
-                    canvasRepository.discardRecovery(currentProjectId)
+                    canvasRepository.discardSessionAutosave(projectId)
+                    if (opening !== loadJob) return@launch
                     _dirty.value = false
                     onDiscarded()
                 } catch (error: Exception) {
-                    allowAutosave = true
+                    if (opening === loadJob) allowAutosave = true
                     throw error
+                } finally {
+                    _saving.value = false
                 }
             }
         }
 
         /** Restores the autosave without clearing it until an explicit save succeeds. */
         fun recoverAutosave() = recoveryController.recover(currentProjectId)
+
+        fun saveRecoveryCopy() = recoveryController.saveCopy(currentProjectId, projectRepository::copyRecovery)
 
         fun discardRecovery() = recoveryController.discard(currentProjectId)
 

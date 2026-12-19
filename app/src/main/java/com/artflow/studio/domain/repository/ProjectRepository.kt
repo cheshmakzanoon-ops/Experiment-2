@@ -45,6 +45,9 @@ interface ProjectRepository {
     /** Copies the saved artwork and recovery snapshot before exposing the new gallery entry. */
     suspend fun duplicateProject(projectId: Long): Long
 
+    /** Publishes the autosave as a separate saved artwork. The original remains protected until verified. */
+    suspend fun copyRecovery(projectId: Long): Long
+
     /** Adds the artwork in an `.artflow` package to the gallery and returns its new id. */
     suspend fun importPackage(bytes: ByteArray): Long = error("Importing artworks is not supported here")
 

@@ -5,6 +5,8 @@ import com.artflow.studio.domain.repository.canvas.CanvasState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -30,12 +32,17 @@ class CanvasRecoveryController(
 
     private var session = 0L
     private var operation: Job? = null
+    private val resolving = MutableStateFlow(false)
+    val busy = resolving.asStateFlow()
+    private var backgroundGeneration = 0L
 
     /** Invalidate the old dialog's work before the next project's lookup or file reads suspend. */
     fun onProjectOpening(projectId: Long) {
         session++
         operation?.cancel()
         operation = null
+        resolving.value = false
+        cancelPendingBackground()
         activeProjectId = projectId
         // Saving remains blocked until opening has established this project's recovery state.
         hasUnresolvedRecovery = true
@@ -50,35 +57,56 @@ class CanvasRecoveryController(
         hasUnresolvedRecovery = recoveryAvailable
     }
 
-    fun recover(projectId: Long) {
-        if (projectId == 0L || projectId != activeProjectId) return
+    /** Admit one choice at a time, including while Room is still committing a separate copy. */
+    private fun resolve(
+        projectId: Long,
+        action: suspend (Long) -> Unit,
+    ) {
+        if (!hasUnresolvedRecovery || resolving.value || projectId == 0L || projectId != activeProjectId) return
         val requestSession = session
-        operation?.cancel()
+        resolving.value = true
         operation =
             scope.launch {
-                val state = canvasRepository.recoverAutosave(projectId)
-                if (requestSession != session || activeProjectId != projectId) return@launch
-                if (state == null) {
-                    notify("There was nothing to recover")
-                } else {
-                    hasUnresolvedRecovery = false
-                    onStateRecovered(state)
-                    notify("Recovered the autosaved version")
+                try {
+                    action(requestSession)
+                } finally {
+                    if (requestSession == session) resolving.value = false
                 }
             }
     }
 
-    fun discard(projectId: Long) {
-        if (projectId == 0L || projectId != activeProjectId) return
-        val requestSession = session
-        operation?.cancel()
-        operation =
-            scope.launch {
-                canvasRepository.discardRecovery(projectId)
-                if (requestSession != session || activeProjectId != projectId) return@launch
+    fun recover(projectId: Long) =
+        resolve(projectId) { request ->
+            val state = canvasRepository.recoverAutosave(projectId)
+            if (request != session) return@resolve
+            if (state == null) {
+                notify("There was nothing to recover")
+            } else {
                 hasUnresolvedRecovery = false
-                onDialogDismissed()
+                onStateRecovered(state)
+                notify("Recovered the autosaved version")
             }
+        }
+
+    fun discard(projectId: Long) =
+        resolve(projectId) { request ->
+            canvasRepository.discardRecovery(projectId)
+            if (request != session) return@resolve
+            hasUnresolvedRecovery = false
+            onDialogDismissed()
+        }
+
+    fun saveCopy(
+        projectId: Long,
+        copy: suspend (Long) -> Long,
+    ) = resolve(projectId) { request ->
+        val copyId = copy(projectId)
+        if (request != session) return@resolve
+        canvasRepository.finishRecoveryCopy(projectId, copyId)
+        if (request != session) return@resolve
+        hasUnresolvedRecovery = false
+        onDialogDismissed()
+        notify("Autosave saved as a separate artwork in the gallery. Your current canvas is unchanged.")
     }
 
     fun dismiss() {
@@ -86,11 +114,17 @@ class CanvasRecoveryController(
         // offering it (Quick menu) until the artist recovers or discards it.
     }
 
+    fun cancelPendingBackground() {
+        backgroundGeneration++
+    }
+
     fun saveOnBackground(projectId: Long) {
         if (projectId != activeProjectId) return
+        val request = backgroundGeneration
         scope.launch {
             if (hasUnresolvedRecovery ||
                 canvasRepository.hasUnresolvedRecovery(projectId) ||
+                request != backgroundGeneration ||
                 !canvasRepository.hasUnsavedChanges()
             ) {
                 return@launch

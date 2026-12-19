@@ -222,6 +222,7 @@ fun CanvasScreen(
     val selectionCount by viewModel.selectionCount.collectAsState()
     val dirty by viewModel.dirty.collectAsState()
     val saving by viewModel.saving.collectAsState()
+    val resolvingRecovery by viewModel.resolvingRecovery.collectAsState()
     val viewScale by viewModel.viewScale.collectAsState()
     val viewRotation by viewModel.viewRotation.collectAsState()
     val viewOffsetX by viewModel.viewOffsetX.collectAsState()
@@ -248,9 +249,9 @@ fun CanvasScreen(
     var dragPreview by remember { mutableStateOf<DragPreview?>(null) }
     var previewBytes by remember { mutableStateOf<ByteArray?>(null) }
     var featherRadius by remember { mutableStateOf(8) }
-    var showRecoveryDialog by remember { mutableStateOf(false) }
+    var showRecoveryDialog by remember(projectId) { mutableStateOf(false) }
     var showBrushEditor by remember { mutableStateOf(false) }
-    var showExitConfirm by remember { mutableStateOf(false) }
+    var showExitConfirm by remember(projectId) { mutableStateOf(false) }
     var focusMode by rememberSaveable(projectId) { mutableStateOf(false) }
     var toolsExpanded by rememberSaveable(projectId) { mutableStateOf(false) }
     var openMenu by remember { mutableStateOf<StudioButton?>(null) }
@@ -1871,47 +1872,60 @@ fun CanvasScreen(
             onDismiss = { effectsLayerId = null },
         )
     }
-    if (showRecoveryDialog) {
-        AlertDialog(
-            // A tap outside the dialog or system Back dismisses the dialog without deleting recoverable artwork.
-            onDismissRequest = {
+    if (ready?.recoveryAvailable == true && (showRecoveryDialog || resolvingRecovery)) {
+        RecoveryDialog(
+            dirty = dirty,
+            busy = resolvingRecovery,
+            onDismiss = {
                 viewModel.dismissRecovery()
                 showRecoveryDialog = false
             },
-            title = { Text(stringResource(R.string.canvasscreen_autosave_found)) },
-            text = {
-                Text(stringResource(R.string.canvasscreen_artflow_closed_unexpectedly_the_last))
+            onRecover = {
+                viewModel.recoverAutosave()
+                showRecoveryDialog = false
             },
-            confirmButton = {
-                TextButton(onClick = {
-                    viewModel.recoverAutosave()
-                    showRecoveryDialog = false
-                }) { Text(stringResource(R.string.canvasscreen_recover)) }
+            onCopy = {
+                viewModel.saveRecoveryCopy()
+                showRecoveryDialog = false
             },
-            dismissButton = {
-                TextButton(onClick = {
-                    viewModel.discardRecovery()
-                    showRecoveryDialog = false
-                }) { Text(stringResource(R.string.canvasscreen_discard)) }
+            onDiscard = {
+                viewModel.discardRecovery()
+                showRecoveryDialog = false
             },
         )
     }
 
     if (showExitConfirm) {
+        val protected = ready?.recoveryAvailable == true
         AlertDialog(
             onDismissRequest = { if (!saving) showExitConfirm = false },
             title = { Text(stringResource(R.string.canvasscreen_save_changes)) },
-            text = { Text(stringResource(R.string.canvasscreen_this_project_has_unsaved_changes)) },
+            text = {
+                Text(stringResource(if (protected) R.string.recovery_exit_notice else R.string.canvasscreen_this_project_has_unsaved_changes))
+            },
             confirmButton = {
                 TextButton(enabled = !saving, onClick = {
-                    viewModel.save {
+                    if (protected) {
                         showExitConfirm = false
-                        onNavigateBack()
+                        showRecoveryDialog = true
+                    } else {
+                        viewModel.save {
+                            showExitConfirm = false
+                            onNavigateBack()
+                        }
                     }
-                }) { Text(if (saving) "Saving…" else "Save and leave") }
+                }) {
+                    Text(
+                        when {
+                            saving -> stringResource(R.string.canvas_finishing)
+                            protected -> stringResource(R.string.recovery_review)
+                            else -> stringResource(R.string.canvas_save_and_leave)
+                        },
+                    )
+                }
             },
             dismissButton = {
-                Row {
+                FlowRow {
                     TextButton(
                         enabled = !saving,
                         onClick = { showExitConfirm = false },

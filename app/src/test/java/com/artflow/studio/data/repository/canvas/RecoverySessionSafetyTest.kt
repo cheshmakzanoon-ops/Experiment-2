@@ -52,6 +52,86 @@ class RecoverySessionSafetyTest {
     @get:Rule val temporary = TemporaryFolder()
 
     @Test
+    fun discardAndLeavePreservesAnEarlierDismissedRecoveryOnReopen() =
+        runTest {
+            Dispatchers.setMain(UnconfinedTestDispatcher(testScheduler))
+            val fixture = Fixture(temporary.newFolder("leave"))
+            val viewModel = fixture.viewModel(fixture.canvas, fixture.projects())
+            try {
+                fixture.prepareRecovery()
+                val recovery = fixture.storage.autosaveFile(FIRST).readBytes()
+                viewModel.open(FIRST)
+                await { viewModel.uiState.first { it is CanvasUiState.Ready } }
+                viewModel.dismissRecovery()
+                fixture.canvas.addLayer("Discard this session")
+                val left = CompletableDeferred<Unit>()
+                viewModel.discardChanges { left.complete(Unit) }
+                await { left.await() }
+                assertArrayEquals(recovery, fixture.storage.autosaveFile(FIRST).readBytes())
+                fixture.canvas.loadCanvas(FIRST)
+                assertTrue(fixture.canvas.hasUnresolvedRecovery(FIRST))
+                fixture.canvas.recoverAutosave(FIRST)
+                assertTrue(fixture.canvas.getAllLayers().any { it.name == "Recovered work" })
+                assertFalse(fixture.canvas.getAllLayers().any { it.name == "Discard this session" })
+            } finally {
+                viewModel.viewModelScope.cancel()
+                fixture.close()
+                Dispatchers.resetMain()
+            }
+        }
+
+    @Test
+    fun savingRecoverySeparatelyKeepsNewEditsAndExcludesCompetingDialogActions() =
+        runTest {
+            Dispatchers.setMain(UnconfinedTestDispatcher(testScheduler))
+            val fixture = Fixture(temporary.newFolder("saveCopy"))
+            val gate = CompletableDeferred<Unit>()
+            val copied = CompletableDeferred<Unit>()
+            var copies = 0
+            val projects =
+                object : ProjectRepository by fixture.projects() {
+                    override suspend fun copyRecovery(projectId: Long): Long {
+                        copies++
+                        fixture.storage.copyRecovery(projectId, SECOND)
+                        copied.complete(Unit)
+                        gate.await()
+                        return SECOND
+                    }
+                }
+            val viewModel = fixture.viewModel(fixture.canvas, projects)
+            try {
+                fixture.prepareRecovery()
+                viewModel.open(FIRST)
+                await { viewModel.uiState.first { it is CanvasUiState.Ready } }
+                fixture.canvas.addLayer("Live edits")
+                viewModel.saveRecoveryCopy()
+                await { copied.await() }
+                viewModel.saveRecoveryCopy()
+                viewModel.discardRecovery()
+                viewModel.recoverAutosave()
+                assertTrue(viewModel.resolvingRecovery.value)
+                assertTrue(fixture.canvas.hasUnresolvedRecovery(FIRST))
+                gate.complete(Unit)
+                await { viewModel.resolvingRecovery.first { !it } }
+
+                assertEquals(1, copies)
+                assertFalse((viewModel.uiState.value as CanvasUiState.Ready).recoveryAvailable)
+                assertFalse(fixture.storage.hasAutosave(FIRST))
+                assertTrue(fixture.canvas.hasUnsavedChanges())
+                fixture.canvas.saveCanvas(FIRST)
+                fixture.canvas.loadCanvas(SECOND)
+                assertTrue(fixture.canvas.getAllLayers().any { it.name == "Recovered work" })
+                assertFalse(fixture.canvas.getAllLayers().any { it.name == "Live edits" })
+                fixture.canvas.loadCanvas(FIRST)
+                assertTrue(fixture.canvas.getAllLayers().any { it.name == "Live edits" })
+            } finally {
+                viewModel.viewModelScope.cancel()
+                fixture.close()
+                Dispatchers.resetMain()
+            }
+        }
+
+    @Test
     fun delayedRecoveryCannotReplaceANewlyOpenedArtworkOrItsUnsavedEdits() =
         runTest {
             Dispatchers.setMain(UnconfinedTestDispatcher(testScheduler))
@@ -217,6 +297,12 @@ class RecoverySessionSafetyTest {
         private val context = mock(Context::class.java).also { `when`(it.filesDir).thenReturn(files) }
         val storage = ProjectStorage(context, io)
         val canvas = CanvasRepositoryImpl(storage)
+
+        fun projects(): ProjectRepository =
+            object : ProjectRepository by mock(ProjectRepository::class.java) {
+                override suspend fun getProjectById(projectId: Long): Project =
+                    Project(projectId, "Artwork $projectId", "", null, 8, 6, 72, 1, 1)
+            }
 
         fun viewModel(
             repository: CanvasRepository,
