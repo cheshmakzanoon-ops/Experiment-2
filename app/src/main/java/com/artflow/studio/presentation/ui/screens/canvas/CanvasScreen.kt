@@ -1483,13 +1483,15 @@ fun CanvasScreen(
                             onModify = viewModel::startEyedropper,
                             onUndo = viewModel::undo,
                             onRedo = viewModel::redo,
-                            onQuickMenu = {
-                                // Switched off in Prefs > Gesture controls, a long press on modify does nothing.
+                            onQuickMenu =
                                 if (settings.modifyHoldQuickMenu) {
-                                    canvasView?.cancelActiveGesture()
-                                    quickMenu = true
-                                }
-                            },
+                                    {
+                                        canvasView?.cancelActiveGesture()
+                                        quickMenu = true
+                                    }
+                                } else {
+                                    null
+                                },
                             onHistory = {
                                 canvasView?.cancelActiveGesture()
                                 showHistory = true

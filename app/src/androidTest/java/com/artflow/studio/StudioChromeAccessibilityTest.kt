@@ -21,6 +21,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
+import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -78,6 +79,7 @@ class StudioChromeAccessibilityTest {
         ),
     )
     private val actions = mutableListOf<String>()
+    private var quickMenu by mutableStateOf<(() -> Unit)?>({ actions += "quick" })
 
     private fun showSidebar(
         height: Int,
@@ -99,7 +101,7 @@ class StudioChromeAccessibilityTest {
                                 onModify = { state = state.copy(eyedropperActive = true) },
                                 onUndo = { actions += "undo" },
                                 onRedo = { actions += "redo" },
-                                onQuickMenu = { actions += "quick" },
+                                onQuickMenu = quickMenu,
                                 onHistory = { actions += "history" },
                             ),
                         )
@@ -132,8 +134,10 @@ class StudioChromeAccessibilityTest {
             assertEquals(0.4f, state.opacity, 0.001f)
             assertEquals(listOf("quick", "undo", "redo", "history"), actions)
             state = state.copy(canRedo = false)
+            quickMenu = null
         }
         redo.assertIsNotEnabled()
+        modify.assertHasClickAction().assert(SemanticsMatcher.keyNotDefined(SemanticsActions.OnLongClick))
     }
 
     @Test

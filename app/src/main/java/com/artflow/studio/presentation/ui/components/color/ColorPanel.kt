@@ -36,6 +36,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.artflow.studio.R
 import com.artflow.studio.core.color.ColorHarmony
+import com.artflow.studio.core.color.ColorWheelState
 import com.artflow.studio.core.color.Palette
 import com.artflow.studio.core.color.PaletteLibrary
 import com.artflow.studio.presentation.ui.theme.LocalArtFlowFlags
@@ -241,6 +242,40 @@ private fun ValueTab(
     onMode: (ColorHarmony.ColorMode) -> Unit,
     onColorSelected: (Int) -> Unit,
 ) {
+    // Black carries no saturation or hue, and grey carries no hue. Keep those edits even
+    // when the parent reflects the same ARGB value back from the slider or exact entry.
+    var hsv by remember { mutableStateOf(ColorWheelState.fromArgb(color)) }
+    var externalColor by remember { mutableIntStateOf(color) }
+    if (externalColor != color) {
+        externalColor = color
+        if (color != hsv.argb) hsv = hsv.withArgb(color)
+    }
+    val channels =
+        if (mode == ColorHarmony.ColorMode.HSV) {
+            listOf("H" to hsv.hue, "S" to hsv.saturation, "V" to hsv.value)
+        } else {
+            ColorHarmony.formatChannels(color, mode)
+        }
+
+    fun changeChannel(
+        index: Int,
+        value: Float,
+    ) {
+        if (mode != ColorHarmony.ColorMode.HSV) {
+            onColorSelected(ColorHarmony.withChannel(color, mode, index, value))
+            return
+        }
+        val previous = hsv.argb
+        hsv =
+            when (index) {
+                0 -> hsv.copy(hue = value)
+                1 -> hsv.copy(saturation = value)
+                else -> hsv.withValue(value)
+            }
+        val selected = hsv.argb
+        if (selected != previous) onColorSelected(selected)
+    }
+
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             // The Hex field below is always shown, so Hex is not a separate mode with sliders of its own.
@@ -252,14 +287,14 @@ private fun ValueTab(
                 )
             }
         }
-        ColorHarmony.formatChannels(color, mode).forEachIndexed { index, (label, value) ->
+        channels.forEachIndexed { index, (label, value) ->
             ChannelSlider(
                 label = label,
                 value = value,
                 range = ColorHarmony.channelRange(mode, index),
                 readout = ColorHarmony.formatChannelValue(mode, index, value),
                 parse = { text -> ColorHarmony.parseChannelValue(mode, index, text) },
-                onChange = { newValue -> onColorSelected(ColorHarmony.withChannel(color, mode, index, newValue)) },
+                onChange = { newValue -> changeChannel(index, newValue) },
             )
         }
         HexField(color = color, onColorSelected = onColorSelected)

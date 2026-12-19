@@ -260,7 +260,7 @@ data class StudioSidebarActions(
     val onUndo: () -> Unit,
     val onRedo: () -> Unit,
     /** Touch and hold the modify button: Procreate's QuickMenu. */
-    val onQuickMenu: () -> Unit = {},
+    val onQuickMenu: (() -> Unit)? = null,
     /** Touch and hold undo or redo: scrub through the history. */
     val onHistory: () -> Unit = {},
 )
@@ -362,7 +362,7 @@ private fun StudioSidebarContent(
                                 role = Role.Button,
                                 onClick = actions.onModify,
                                 onLongClick = actions.onQuickMenu,
-                                onLongClickLabel = stringResource(R.string.studiochrome_quickmenu),
+                                onLongClickLabel = actions.onQuickMenu?.let { stringResource(R.string.studiochrome_quickmenu) },
                             ).wrapContentSize()
                             .size(28.dp)
                             .clip(RoundedCornerShape(8.dp))

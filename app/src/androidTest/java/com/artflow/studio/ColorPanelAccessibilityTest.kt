@@ -115,6 +115,48 @@ class ColorPanelAccessibilityTest {
     }
 
     @Test
+    fun brightnessAndSaturationRestoreTheSelectedHueAfterBlackAndGrey() {
+        showPanel()
+        choose("Value")
+        control("Brightness", "100%").performSemanticsAction(SemanticsActions.SetProgress) { it(0f) }
+        compose.runOnIdle { assertEquals(0x7F000000, color) }
+        control("Hue", "120°")
+        control("Saturation", "100%")
+        control("Brightness", "0%").performSemanticsAction(SemanticsActions.SetProgress) { it(1f) }
+        compose.runOnIdle { assertEquals(green, color) }
+
+        control("Saturation", "100%").performSemanticsAction(SemanticsActions.SetProgress) { it(0f) }
+        compose.runOnIdle { assertEquals(0x7FFFFFFF, color) }
+        control("Hue", "120°")
+        control("Saturation", "0%").performSemanticsAction(SemanticsActions.SetProgress) { it(1f) }
+        compose.runOnIdle { assertEquals(green, color) }
+    }
+
+    @Test
+    fun exactChannelsCanBeSetWhileBlackAndAnExternalColourUpdatesHueAndAlpha() {
+        color = 0x7F000000
+        showPanel()
+        choose("Value")
+        control("Exact Hue", "0°").performClick()
+        compose.onNodeWithText("Hue").performTextReplacement("120")
+        compose.onNodeWithText("OK").performClick()
+        control("Exact Saturation", "0%").performClick()
+        compose.onNodeWithText("Saturation").performTextReplacement("100")
+        compose.onNodeWithText("OK").performClick()
+        compose.runOnIdle { assertEquals(0x7F000000, color) }
+        control("Hue", "120°")
+        control("Saturation", "100%")
+        control("Brightness", "0%").performSemanticsAction(SemanticsActions.SetProgress) { it(1f) }
+        compose.runOnIdle {
+            assertEquals(green, color)
+            color = 0x400000FF
+        }
+        control("Hue", "240°")
+        control("Brightness", "100%").performSemanticsAction(SemanticsActions.SetProgress) { it(0.5f) }
+        compose.runOnIdle { assertEquals(0x40000080, color) }
+    }
+
+    @Test
     fun previousSecondaryAndRecentSwatchesIdentifyTheColourAndAcceptEdgeTaps() {
         showPanel()
         revealRow(hasContentDescription("Previous colour"))
