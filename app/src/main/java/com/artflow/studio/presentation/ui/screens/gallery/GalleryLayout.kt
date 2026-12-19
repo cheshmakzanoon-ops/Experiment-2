@@ -181,7 +181,7 @@ internal fun StackDialog(
     val collision = name.trim() in stacks
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(title) },
+        title = { Text(title, maxLines = 2, overflow = TextOverflow.Ellipsis) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 LazyColumn(Modifier.heightIn(max = 220.dp)) {

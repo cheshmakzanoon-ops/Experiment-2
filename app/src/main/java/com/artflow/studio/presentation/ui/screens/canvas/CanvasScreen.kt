@@ -23,6 +23,7 @@ import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -1424,7 +1425,7 @@ fun CanvasScreen(
                             color = MaterialTheme.colorScheme.onSurface,
                             modifier =
                                 Modifier
-                                    .align(if (settings.rightHandedInterface) Alignment.TopStart else Alignment.TopEnd)
+                                    .align(if (settings.rightHandedInterface) AbsoluteAlignment.TopLeft else AbsoluteAlignment.TopRight)
                                     .padding(8.dp)
                                     .background(MaterialTheme.colorScheme.surface, RoundedCornerShape(6.dp))
                                     .padding(horizontal = 8.dp, vertical = 4.dp),
@@ -1496,12 +1497,8 @@ fun CanvasScreen(
                                 showHistory = true
                             },
                         ),
-                    modifier =
-                        if (settings.rightHandedInterface) {
-                            Modifier.align(Alignment.CenterEnd).padding(end = 8.dp)
-                        } else {
-                            Modifier.align(Alignment.CenterStart).padding(start = 8.dp)
-                        },
+                    modifier = Modifier.align(Alignment.Center).padding(horizontal = 8.dp),
+                    dockRight = settings.rightHandedInterface,
                 )
             }
             if (showReference && ready != null) {

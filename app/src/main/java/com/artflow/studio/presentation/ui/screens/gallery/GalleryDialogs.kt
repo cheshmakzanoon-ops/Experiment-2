@@ -1,5 +1,7 @@
 package com.artflow.studio.presentation.ui.screens.gallery
 
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -11,7 +13,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextOverflow
 import com.artflow.studio.R
 import com.artflow.studio.domain.model.Project
 import com.artflow.studio.presentation.ui.viewmodel.MAX_STACK_NAME
@@ -166,10 +170,22 @@ internal fun DeleteDialog(
     onDismiss: () -> Unit,
     onDelete: () -> Unit,
 ) {
+    var truncated by remember(project.name) { mutableStateOf(false) }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.galleryscreen_delete_project, project.name)) },
-        text = { Text(stringResource(R.string.galleryscreen_the_artwork_and_its_layers_are_removed)) },
+        title = {
+            Text(
+                stringResource(R.string.galleryscreen_delete_project, project.name),
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                onTextLayout = { truncated = it.hasVisualOverflow },
+            )
+        },
+        text = {
+            // Keep the full name available for distinguishing artworks with the same prefix.
+            val warning = stringResource(R.string.galleryscreen_the_artwork_and_its_layers_are_removed)
+            Text(if (truncated) "$warning\n\n${project.name}" else warning, Modifier.verticalScroll(rememberScrollState()))
+        },
         confirmButton = {
             TextButton(
                 onClick = onDelete,

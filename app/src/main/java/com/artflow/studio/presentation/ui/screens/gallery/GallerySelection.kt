@@ -38,6 +38,7 @@ internal data class SelectionActions(
     val onDelete: () -> Unit,
     val onDone: () -> Unit,
     val onSelectAll: () -> Unit,
+    val canSelectAll: Boolean,
     val onShare: () -> Unit,
     val onFavorite: () -> Unit,
     /** True when every chosen artwork is a favourite, so the command removes the star instead of adding it. */
@@ -100,7 +101,11 @@ private fun SelectionMenu(
             Icon(Icons.Default.MoreVert, contentDescription = stringResource(R.string.gallery_more_actions))
         }
         DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
-            DropdownMenuItem(text = { Text(stringResource(R.string.gallery_select_all)) }, onClick = choose(actions.onSelectAll))
+            DropdownMenuItem(
+                text = { Text(stringResource(R.string.gallery_select_all)) },
+                onClick = choose(actions.onSelectAll),
+                enabled = actions.canSelectAll,
+            )
             if (compact) {
                 DropdownMenuItem(
                     text = { Text(stringResource(R.string.galleryselection_stack)) },

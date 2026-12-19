@@ -50,6 +50,7 @@ import androidx.compose.ui.input.pointer.PointerInputScope
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
@@ -63,6 +64,7 @@ import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.artflow.studio.R
 import com.artflow.studio.core.perspective.PerspectiveGuide
@@ -269,6 +271,7 @@ fun StudioSidebar(
     state: StudioSidebarState,
     actions: StudioSidebarActions,
     modifier: Modifier = Modifier,
+    dockRight: Boolean = false,
 ) {
     BoxWithConstraints(modifier) {
         val target = studioTouchSize()
@@ -279,7 +282,9 @@ fun StudioSidebar(
         val sliderHeight = ((maxHeight - fixedHeight - 4.dp) / 2).coerceIn(target, MAX_SLIDER)
         // Keep the centre of the artwork exposed even when both dimensions are small.
         val sidebarWidth = (maxWidth / 3).coerceAtLeast(target + SIDEBAR_GAP * 2)
-        StudioSidebarContent(state, actions, sliderHeight, singleColumn, sidebarWidth)
+        // The hand preference names a physical edge. Row order follows the reading direction.
+        val dockAtEnd = dockRight == (LocalLayoutDirection.current == LayoutDirection.Ltr)
+        StudioSidebarContent(state, actions, sliderHeight, singleColumn, sidebarWidth, dockAtEnd)
     }
 }
 
@@ -291,12 +296,29 @@ private fun StudioSidebarContent(
     sliderHeight: Dp,
     singleColumn: Boolean,
     sidebarWidth: Dp,
+    dockAtEnd: Boolean,
 ) {
     var draggingSize by remember { mutableStateOf(false) }
     var draggingOpacity by remember { mutableStateOf(false) }
     val sizeText = stringResource(R.string.editor_size_value, state.size.roundToInt())
     val opacityText = stringResource(R.string.editor_opacity_value, (state.opacity * 100).roundToInt())
-    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+    // Keep the controls pinned under the pointer. The readout gets only the remaining space
+    // on the canvas side, even when the number grows or the artist uses large text.
+    val readout: @Composable RowScope.() -> Unit = {
+        if (draggingSize || draggingOpacity) {
+            SliderReadoutPill(
+                text = if (draggingSize) sizeText else opacityText,
+                previewFraction = if (draggingSize) sizeToSlider(state.size, state.sizeRange) else null,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+        }
+    }
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp, if (dockAtEnd) Alignment.End else Alignment.Start),
+    ) {
+        if (dockAtEnd) readout()
         Surface(
             modifier = Modifier.widthIn(max = sidebarWidth),
             shape = RoundedCornerShape(22.dp),
@@ -378,12 +400,7 @@ private fun StudioSidebarContent(
                 )
             }
         }
-        if (draggingSize || draggingOpacity) {
-            SliderReadoutPill(
-                text = if (draggingSize) sizeText else opacityText,
-                previewFraction = if (draggingSize) sizeToSlider(state.size, state.sizeRange) else null,
-            )
-        }
+        if (!dockAtEnd) readout()
     }
 }
 
@@ -391,8 +408,10 @@ private fun StudioSidebarContent(
 private fun SliderReadoutPill(
     text: String,
     previewFraction: Float?,
+    modifier: Modifier,
 ) {
     Surface(
+        modifier = modifier,
         shape = RoundedCornerShape(999.dp),
         color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.94f),
         border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),

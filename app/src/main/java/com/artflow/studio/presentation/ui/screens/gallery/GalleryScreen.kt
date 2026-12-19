@@ -162,6 +162,7 @@ fun GalleryScreen(
                         onDelete = { dialogs.batch = GalleryBatch.DELETE },
                         onDone = { selection = null },
                         onSelectAll = { selection = layout.projects.mapTo(HashSet(), Project::id) },
+                        canSelectAll = layout.projects.isNotEmpty(),
                         onShare = { scope.launch { shareProjects(viewModel, picked, context, snackbarHostState) } },
                         onFavorite = { viewModel.setFavorite(picked, !picked.all(Project::isFavorite)) },
                         allFavourite = picked.isNotEmpty() && picked.all(Project::isFavorite),
