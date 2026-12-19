@@ -699,8 +699,8 @@ class CanvasRepositoryImpl
                 val document = persistRasters(snapshot)
                 // The manifest is the commit point. A cancelled or failed pre-commit write leaves the
                 // old manifest and all of its rasters intact. Never mark newer edits as saved.
-                storage.saveDocument(projectId, document)
-                storage.discardAutosave(projectId)
+                val commit = storage.commitDocument(projectId, document)
+                storage.discardAutosave(projectId, through = commit.generation)
                 unresolvedRecoveryProjects.remove(projectId)
                 val composite =
                     withContext(Dispatchers.Default) {
@@ -709,10 +709,9 @@ class CanvasRepositoryImpl
                 // Tagged with the document's profile so viewers show Display P3 artwork correctly.
                 val profile = snapshot.scene.colorProfile
                 val flattened = withContext(Dispatchers.Default) { BitmapPixelBridge.toPngBytes(composite, profile = profile) }
-                storage.saveFlattened(projectId, flattened)
                 val thumbnail =
                     withContext(Dispatchers.Default) { BitmapPixelBridge.toPngBytes(scaleDown(composite, 512), profile = profile) }
-                val path = storage.saveThumbnail(projectId, thumbnail)
+                val path = storage.publishPreviews(commit, flattened, thumbnail)
                 withState {
                     if (currentProjectId == projectId) {
                         val savedLayers = document.frames.flatMap { it.layers }.associateBy { it.id }

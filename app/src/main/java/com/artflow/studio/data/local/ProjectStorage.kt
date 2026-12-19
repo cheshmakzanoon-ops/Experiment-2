@@ -133,15 +133,30 @@ class ProjectStorage
         suspend fun saveDocument(
             projectId: Long,
             document: CanvasDocument,
-        ): File =
+        ): File = commitDocument(projectId, document).file
+
+        /** [StorageCommitTime] orders each new primary strictly after both previous manifests. */
+        internal data class CommittedDocument(
+            val projectId: Long,
+            val file: File,
+            val generation: Long,
+        )
+
+        internal suspend fun commitDocument(
+            projectId: Long,
+            document: CanvasDocument,
+        ): CommittedDocument =
             withContext(ioDispatcher) {
                 val bytes = encodeDocument(document)
                 rasterRetentionMutex.withLock {
                     val file = documentFile(projectId)
                     val previous = maxOf(file.lastModified(), autosaveFile(projectId).lastModified())
-                    writeAtomically(file, previous) { out -> out.write(bytes) }
+                    val previews = listOf(flattenedFile(projectId), thumbnailFile(projectId))
+                    PreviewRetirement(file, previews, context.filesDir).duringCommit { retire ->
+                        writeAtomically(file, previous, beforeCommit = retire) { out -> out.write(bytes) }
+                    }
                     Timber.d("Saved project $projectId (v${document.version}, ${document.resolvedFrames().size} frames)")
-                    file
+                    CommittedDocument(projectId, file, file.lastModified())
                 }
             }
 
@@ -170,13 +185,17 @@ class ProjectStorage
             }
         }
 
-        suspend fun discardAutosave(projectId: Long) =
-            withContext(ioDispatcher) {
-                rasterRetentionMutex.withLock {
-                    val file = autosaveFile(projectId)
-                    check(!file.exists() || file.delete()) { "Could not discard the recovery snapshot" }
+        suspend fun discardAutosave(
+            projectId: Long,
+            through: Long = Long.MAX_VALUE,
+        ) = withContext(ioDispatcher) {
+            rasterRetentionMutex.withLock {
+                val file = autosaveFile(projectId)
+                check(!file.exists() || file.lastModified() > through || file.delete()) {
+                    "Could not discard the recovery snapshot"
                 }
             }
+        }
 
         /** A Room commit must precede this step. A later autosave must never be cleared by an earlier copy. */
         internal suspend fun retireCopiedAutosave(
@@ -284,6 +303,22 @@ class ProjectStorage
         // -----------------------------------------------------------------------------------------
         // Composite / thumbnail
         // -----------------------------------------------------------------------------------------
+
+        /** A slow renderer cannot install an older artwork's pixels after another save has committed. */
+        internal suspend fun publishPreviews(
+            commit: CommittedDocument,
+            flattened: ByteArray,
+            thumbnail: ByteArray,
+        ): String =
+            withContext(ioDispatcher) {
+                rasterRetentionMutex.withLock {
+                    check(commit.file.isFile && commit.file.lastModified() == commit.generation) {
+                        "A newer artwork was saved before the preview finished"
+                    }
+                    saveFlattened(commit.projectId, flattened)
+                    saveThumbnail(commit.projectId, thumbnail)
+                }
+            }
 
         suspend fun saveFlattened(
             projectId: Long,
