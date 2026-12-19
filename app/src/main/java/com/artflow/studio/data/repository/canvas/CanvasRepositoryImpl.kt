@@ -374,7 +374,6 @@ class CanvasRepositoryImpl
             return layer
         }
 
-        @Suppress("TooGenericExceptionCaught") // Any failure to open the primary must leave a healthy recovery reachable.
         override suspend fun loadOrCreate(
             projectId: Long,
             width: Int,
@@ -384,6 +383,7 @@ class CanvasRepositoryImpl
 
         // A preceding editor can finish an admitted background write after its scope is cancelled.
         // Read the primary and decide whether to protect recovery in the same critical section.
+        @Suppress("TooGenericExceptionCaught") // Any failure to open the primary must leave a healthy recovery reachable.
         private suspend fun loadOrCreateLocked(
             projectId: Long,
             width: Int,
