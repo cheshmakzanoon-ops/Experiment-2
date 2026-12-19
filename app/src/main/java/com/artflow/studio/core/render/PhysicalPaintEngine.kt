@@ -48,17 +48,24 @@ class PhysicalPaintPlane(
         }
     }
 
-    /** Visits each in-bounds cell of the tile at [key]: its index in the tile's arrays and its plane coordinates. */
+    /** Visits in-bounds cells of the tile at [key], optionally clipped to a smaller document rectangle. */
     private inline fun forEachCell(
         key: Long,
+        left: Int = 0,
+        top: Int = 0,
+        right: Int = width,
+        bottom: Int = height,
         visit: (index: Int, x: Int, y: Int) -> Unit,
     ) {
         val originX = (key ushr 32).toInt() * TILE_SIZE
         val originY = (key and 0xFFFFFFFFL).toInt() * TILE_SIZE
-        val columns = min(TILE_SIZE, width - originX)
-        val rows = min(TILE_SIZE, height - originY)
-        for (ly in 0 until rows) {
-            for (lx in 0 until columns) visit(ly * TILE_SIZE + lx, originX + lx, originY + ly)
+        val startX = max(0, left - originX)
+        val startY = max(0, top - originY)
+        val endX = min(TILE_SIZE, right - originX)
+        val endY = min(TILE_SIZE, bottom - originY)
+        if (startX >= endX || startY >= endY) return
+        for (ly in startY until endY) {
+            for (lx in startX until endX) visit(ly * TILE_SIZE + lx, originX + lx, originY + ly)
         }
     }
 
@@ -300,9 +307,15 @@ class PhysicalPaintPlane(
         newHeight: Int,
     ): PhysicalPaintPlane {
         val out = PhysicalPaintPlane(newWidth, newHeight)
+        val x0 = max(0, left)
+        val y0 = max(0, top)
+        val x1 = min(width.toLong(), left.toLong() + newWidth).toInt()
+        val y1 = min(height.toLong(), top.toLong() + newHeight).toInt()
+        if (x0 >= x1 || y0 >= y1) return out
+        // A small preview may touch only a few cells of a large painted document.
         for ((key, tile) in tiles) {
-            forEachCell(key) { i, x, y ->
-                if (x in left until left + newWidth && y in top until top + newHeight && tile.hasStateAt(i)) {
+            forEachCell(key, x0, y0, x1, y1) { i, x, y ->
+                if (tile.hasStateAt(i)) {
                     out.setCell(x - left, y - top, tile.wetness[i], tile.impastoHeight[i], tile.pigmentLoad[i])
                 }
             }
@@ -712,12 +725,51 @@ object PhysicalPaintEngine {
         val hz = (lz + 1f) / hLen
         val params =
             RakingLightParams(lx, ly, lz, hx, hy, hz, impastoDepth.coerceIn(0f, 1f) * 3.2f, gloss.coerceIn(0f, 1f) * 0.38f)
+        shadeRakingTiles(colorBuffer, plane, w, h, params)
+    }
+
+    /** The central difference reaches one pixel past each occupied tile, even into an empty one. */
+    private fun shadeRakingTiles(
+        colorBuffer: PixelBuffer,
+        plane: PhysicalPaintPlane,
+        width: Int,
+        height: Int,
+        params: RakingLightParams,
+    ) {
+        if (width < 3 || height < 3) return
+        val side = PhysicalPaintPlane.TILE_SIZE
+        val columns = (width + side - 1) / side
+        val rows = (height + side - 1) / side
+        val occupied = BooleanArray(columns * rows)
         for ((tx, ty) in plane.allocatedTileCoords()) {
-            val x0 = max(1, tx * PhysicalPaintPlane.TILE_SIZE)
-            val y0 = max(1, ty * PhysicalPaintPlane.TILE_SIZE)
-            val x1 = min(w - 2, (tx + 1) * PhysicalPaintPlane.TILE_SIZE - 1)
-            val y1 = min(h - 2, (ty + 1) * PhysicalPaintPlane.TILE_SIZE - 1)
-            shadeRakingTile(colorBuffer, plane, x0, y0, x1, y1, params)
+            if (tx in 0 until columns && ty in 0 until rows) occupied[ty * columns + tx] = true
+        }
+        // A tile containing only the outermost row or column contributes to neighboring normals
+        // but has no interior pixels of its own to shade.
+        for (ty in 0..(height - 2) / side) {
+            for (tx in 0..(width - 2) / side) {
+                val index = ty * columns + tx
+                val x0 = max(1, tx * side)
+                val x1 = min(width - 2, (tx + 1) * side - 1)
+                var y0 = max(1, ty * side)
+                var y1 = min(height - 2, (ty + 1) * side - 1)
+                if (occupied[index]) {
+                    shadeRakingTile(colorBuffer, plane, x0, y0, x1, y1, params)
+                    continue
+                }
+                // Shade just the exposed strips. The horizontal strips own the corners so a
+                // pixel influenced by both adjoining ridges receives the combined normal once.
+                if (ty > 0 && occupied[index - columns]) {
+                    shadeRakingTile(colorBuffer, plane, x0, y0, x1, y0, params)
+                    y0++
+                }
+                if (ty + 1 < rows && occupied[index + columns]) {
+                    shadeRakingTile(colorBuffer, plane, x0, y1, x1, y1, params)
+                    y1--
+                }
+                if (tx > 0 && occupied[index - 1]) shadeRakingTile(colorBuffer, plane, x0, y0, x0, y1, params)
+                if (tx + 1 < columns && occupied[index + 1]) shadeRakingTile(colorBuffer, plane, x1, y0, x1, y1, params)
+            }
         }
     }
 
