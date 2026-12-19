@@ -127,6 +127,9 @@ class CanvasRepositoryImpl
         // --- Document state -----------------------------------------------------------------------
 
         private var currentProjectId: Long = 0
+        override var isRecoveryPlaceholder = false
+            private set
+
         private var canvasWidth = 1920
         private var canvasHeight = 1080
         private var canvasDpi = 72
@@ -363,6 +366,7 @@ class CanvasRepositoryImpl
             // A freshly created canvas gets a synthetic id; callers that have a real project id
             // overwrite it via `loadOrCreate`.
             currentProjectId = System.currentTimeMillis()
+            isRecoveryPlaceholder = false
             return currentProjectId
         }
 
@@ -411,6 +415,8 @@ class CanvasRepositoryImpl
             createCanvas(width, height, dpi)
             return withState {
                 currentProjectId = projectId
+                // Copying or deleting the autosave cannot make a failed primary load successful.
+                isRecoveryPlaceholder = primaryLoadFailed
                 // A crash can leave the first autosave before any explicit document exists.
                 // The blank fallback must not authorize save/export to discard that only copy.
                 val recoveryAvailable =
@@ -517,6 +523,7 @@ class CanvasRepositoryImpl
             frameClipboard = null
             editRevision++
             currentProjectId = projectId
+            isRecoveryPlaceholder = false
             canvasWidth = document.width
             canvasHeight = document.height
             canvasDpi = document.dpi
@@ -657,6 +664,7 @@ class CanvasRepositoryImpl
         private suspend fun captureSave(projectId: Long): SaveSnapshot =
             withState {
                 check(projectId == currentProjectId && frameList.isNotEmpty()) { "The requested artwork is no longer open" }
+                check(!isRecoveryPlaceholder) { "The saved artwork could not be opened. Retry opening it before saving." }
                 // Never publish a primary or recovery manifest beyond this device's reopen budget.
                 rasterBudget.requireFits(canvasWidth, canvasHeight, rasterPlanes(allLayers()))
                 SaveSnapshot(projectId, editRevision, currentSnapshot(), renderSettings(), nextLayerId, trackedMs.get(), seamlessTileMode)

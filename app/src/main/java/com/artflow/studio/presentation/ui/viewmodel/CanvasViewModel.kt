@@ -243,6 +243,7 @@ class CanvasViewModel
                 scope = viewModelScope + editorErrors,
                 notify = ::notify,
                 onStateRecovered = { state ->
+                    allowAutosave = true
                     _uiState.value =
                         CanvasUiState.Ready(
                             projectId = currentProjectId,
@@ -261,8 +262,12 @@ class CanvasViewModel
                     startAutosave()
                 },
                 onDialogDismissed = {
-                    (_uiState.value as? CanvasUiState.Ready)?.let {
-                        _uiState.value = it.copy(recoveryAvailable = false)
+                    if (canvasRepository.isRecoveryPlaceholder) {
+                        showPrimaryLoadError(autosavePending = false)
+                    } else {
+                        (_uiState.value as? CanvasUiState.Ready)?.let {
+                            _uiState.value = it.copy(recoveryAvailable = false)
+                        }
                     }
                 },
             )
@@ -329,6 +334,10 @@ class CanvasViewModel
                         }
                         val recoveryAvailable = canvasRepository.hasRecovery(projectId)
                         recoveryController.onProjectOpened(projectId, recoveryAvailable)
+                        if (canvasRepository.isRecoveryPlaceholder && !recoveryAvailable) {
+                            showPrimaryLoadError(autosavePending = false)
+                            return@launch
+                        }
                         PendingImports.takeProfile(projectId)?.let { canvasRepository.setColorProfile(it, undoable = false) }
                         model.initialize(projectId) { ModelImports.updateProject(projectRepository, it) }
                         refreshAfterSave(projectId)
@@ -349,6 +358,7 @@ class CanvasViewModel
                         val recordingRequest = timelapseControlRequest
                         val recording = timelapse.isRecording(projectId)
                         if (recordingRequest === timelapseControlRequest) _timelapseRecording.value = recording
+                        if (canvasRepository.isRecoveryPlaceholder) return@launch
                         startObserving()
                         startAutosave()
                         PendingImports.take(projectId)?.let { (img, priv) ->
@@ -1490,7 +1500,21 @@ class CanvasViewModel
 
         fun discardRecovery() = recoveryController.discard(currentProjectId)
 
-        fun dismissRecovery() = recoveryController.dismiss()
+        fun dismissRecovery() {
+            recoveryController.dismiss()
+            if (canvasRepository.isRecoveryPlaceholder) showPrimaryLoadError(autosavePending = true)
+        }
+
+        private fun showPrimaryLoadError(autosavePending: Boolean) {
+            allowAutosave = false
+            val next =
+                if (autosavePending) {
+                    "Your autosave is still available. Retry to review it or return to the gallery."
+                } else {
+                    "The original file is unchanged. Retry opening it or return to the gallery."
+                }
+            _uiState.value = CanvasUiState.Error("The saved artwork could not be opened. $next")
+        }
 
         /** Time spent changing this artwork, for Canvas information. */
         fun trackedTimeMs(): Long = canvasRepository.trackedTimeMs()

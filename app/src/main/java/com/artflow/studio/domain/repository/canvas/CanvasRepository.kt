@@ -68,6 +68,9 @@ interface CanvasRepository {
     /** True when an autosave exists that has not yet been recovered or explicitly discarded. */
     suspend fun hasUnresolvedRecovery(projectId: Long): Boolean
 
+    /** A failed primary load can show recovery choices, but its temporary blank canvas is never artwork. */
+    val isRecoveryPlaceholder: Boolean get() = false
+
     /** Restores the autosave copy; used by the crash-recovery prompt. */
     suspend fun recoverAutosave(projectId: Long): CanvasState?
 

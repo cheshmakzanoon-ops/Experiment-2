@@ -147,6 +147,7 @@ internal class CanvasExportController(
             check(!repository.hasUnresolvedRecovery(projectId)) {
                 "Resolve recovery before exporting artwork"
             }
+            check(!repository.isRecoveryPlaceholder) { "The saved artwork could not be opened. Retry opening it before exporting." }
             val format =
                 if (options.area == ExportArea.ALL_FRAMES && options.format == ExportFormat.PNG) {
                     ExportFormat.FRAME_SEQUENCE

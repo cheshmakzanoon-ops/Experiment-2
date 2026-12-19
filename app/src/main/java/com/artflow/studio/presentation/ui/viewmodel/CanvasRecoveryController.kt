@@ -138,7 +138,7 @@ class CanvasRecoveryController(
     }
 
     fun saveOnBackground(projectId: Long) {
-        if (projectId != activeProjectId) return
+        if (projectId != activeProjectId || canvasRepository.isRecoveryPlaceholder) return
         val request = backgroundGeneration
         scope.launch {
             if (hasUnresolvedRecovery || canvasRepository.hasUnresolvedRecovery(projectId)) return@launch
