@@ -6,6 +6,7 @@ import com.artflow.studio.core.export.ExportArea
 import com.artflow.studio.core.export.ExportFormat
 import com.artflow.studio.core.export.ExportOptions
 import com.artflow.studio.core.pixels.PixelBuffer
+import com.artflow.studio.core.pixels.SelectionMask
 import com.artflow.studio.data.export.ArtworkExporter
 import com.artflow.studio.data.export.TimelapseRecorder
 import com.artflow.studio.data.local.ProjectStorage
@@ -134,8 +135,7 @@ class RenderedAnimationExportTest {
             assertEquals(ColorProfile.DISPLAY_P3, repository.getColorProfile())
         }
 
-    /** The JDK parses the actual compressed ICC payload. Check its D50-adapted Display P3 primaries. */
-    private fun checkedP3Chunks(bytes: ByteArray): List<Pair<String, ByteArray>> {
+    private fun pngChunks(bytes: ByteArray): List<Pair<String, ByteArray>> {
         val input = ByteBuffer.wrap(bytes, 8, bytes.size - 8)
         val chunks = mutableListOf<Pair<String, ByteArray>>()
         while (input.hasRemaining()) {
@@ -145,6 +145,12 @@ class RenderedAnimationExportTest {
             chunks += type to ByteArray(size).also { input.get(it) }
             input.int // CRC is independently checked in ApngMetadataRegressionTest.
         }
+        return chunks
+    }
+
+    /** The JDK parses the actual compressed ICC payload. Check its D50-adapted Display P3 primaries. */
+    private fun checkedP3Chunks(bytes: ByteArray): List<Pair<String, ByteArray>> {
+        val chunks = pngChunks(bytes)
         val density = ByteBuffer.wrap(chunks.single { it.first == "pHYs" }.second)
         assertEquals(11811, density.int)
         assertEquals(11811, density.int)
@@ -157,6 +163,35 @@ class RenderedAnimationExportTest {
         assertEquals(0.7841f, matrix[2][2], 0.0001f)
         return chunks
     }
+
+    @Test
+    fun croppedFramesKeepSharedBoundsAndOnlyTheSelectionChangesCoverage() =
+        runTest {
+            val red = 0xFFFF0000.toInt()
+            val blue = 0xFF0000FF.toInt()
+            frame(red, 1 * 8 + 2, first = true)
+            frame(blue, 4 * 8 + 6)
+            val mask = SelectionMask(8, 6)
+            mask.coverage[1 * 8 + 2] = 128.toByte()
+            mask.coverage[4 * 8 + 6] = 255.toByte()
+            repository.setSelection(mask)
+            val original = mask.coverage.copyOf()
+            for (area in listOf(ExportArea.SELECTION, ExportArea.CONTENT_BOUNDS)) {
+                val options = ExportOptions(ExportFormat.FRAME_SEQUENCE, area = area)
+                val result = renderedExport(repository, exporter, 1, "Cropped", options).getOrThrow()
+                assertEquals(5, result.width)
+                assertEquals(4, result.height)
+                ZipFile(result.filePath).use { zip ->
+                    val images = zip.entries().toList().map { entry -> zip.getInputStream(entry).use { ImageIO.read(it) } }
+                    assertEquals(2, images.size)
+                    assertEquals(if (area == ExportArea.SELECTION) 0x80FF0000.toInt() else red, images[0].getRGB(0, 0))
+                    assertEquals(0, images[0].getRGB(4, 3))
+                    assertEquals(0, images[1].getRGB(0, 0))
+                    assertEquals(blue, images[1].getRGB(4, 3))
+                }
+            }
+            assertArrayEquals(original, repository.selection()!!.coverage)
+        }
 
     @Test
     fun shortGifHoldsReportThePlaybackLimitAndUseTwoCentiseconds() =
@@ -357,6 +392,50 @@ class RenderedAnimationExportTest {
         }
 
     @Test
+    fun disablingFileLoopFinishesAPingPongTimelineOnItsFirstDrawing() = runTest { verifyLoopOverride(loop = false) }
+
+    @Test
+    fun enablingFileLoopAvoidsADoubleHoldAtThePingPongSeam() = runTest { verifyLoopOverride(loop = true) }
+
+    private suspend fun verifyLoopOverride(loop: Boolean) {
+        val colors = listOf(0xFFFF0000.toInt(), 0xFF00FF00.toInt(), 0xFF0000FF.toInt())
+        colors.forEachIndexed { index, color -> frame(color, 0, first = index == 0) }
+        repository.updateAnimationSettings(
+            repository.timeline.value.settings
+                .copy(loop = !loop, pingPong = true),
+        )
+        val before = repository.timeline.value
+        val order = if (loop) listOf(0, 1, 2, 1) else listOf(0, 1, 2, 1, 0)
+        val holds = order.map { (it + 1) * 100 }
+
+        suspend fun export(format: ExportFormat): File {
+            val options = ExportOptions(format = format, gifLoop = loop)
+            val result = renderedExport(repository, exporter, 1L, "Override", options).getOrThrow()
+            if (format != ExportFormat.FRAME_SEQUENCE) assertEquals(order.size, result.frameCount)
+            return File(result.filePath)
+        }
+
+        assertGifCycle(export(ExportFormat.GIF), loop, order.map { colors[it] }, holds)
+        val png = pngChunks(export(ExportFormat.APNG).readBytes())
+        val control = ByteBuffer.wrap(png.single { it.first == "acTL" }.second)
+        assertEquals(order.size, control.int)
+        assertEquals(if (loop) 0 else 1, control.int)
+        val delays = png.filter { it.first == "fcTL" }.map { ByteBuffer.wrap(it.second).getShort(20).toInt() }
+        assertEquals(holds, delays)
+        val images = png.filter { it.first == "IDAT" || it.first == "fdAT" }
+        assertEquals(order.size, images.size)
+        images.forEachIndexed { index, (type, data) ->
+            val offset = if (type == "fdAT") 4 else 0
+            val rows = InflaterInputStream(data.inputStream(offset, data.size - offset)).use { it.readBytes() }
+            // The first pixel of the first scanline follows its filter byte in RGBA order.
+            assertEquals(colors[order[index]], Integer.rotateRight(ByteBuffer.wrap(rows).getInt(1), 8))
+        }
+        // A stale switch value after changing format must not override the timeline in a ZIP.
+        ZipFile(export(ExportFormat.FRAME_SEQUENCE)).use { zip -> assertEquals(if (loop) 5 else 4, zip.size()) }
+        assertEquals(before, repository.timeline.value)
+    }
+
+    @Test
     fun aFiniteBounceFileIncludesTheReturnLegAndFinalFirstFrameHold() =
         runTest {
             val red = 0xFFFF0000.toInt()
@@ -378,32 +457,39 @@ class RenderedAnimationExportTest {
                     ExportOptions(format = ExportFormat.GIF, gifLoop = false),
                 ).getOrThrow()
             assertEquals(5, result.frameCount)
-            assertFalse(File(result.filePath).readBytes().toString(Charsets.ISO_8859_1).contains("NETSCAPE2.0"))
-            val reader = ImageIO.getImageReadersByFormatName("gif").next()
-            ImageIO.createImageInputStream(File(result.filePath)).use { input ->
-                try {
-                    reader.input = input
-                    val colors = listOf(red, green, blue, green, red)
-                    val holds = listOf(100, 200, 300, 200, 100)
-                    assertEquals(colors.size, reader.getNumImages(true))
-                    colors.forEachIndexed { index, color ->
-                        assertEquals(color, reader.read(index).getRGB(0, 0))
-                        val root = reader.getImageMetadata(index).getAsTree("javax_imageio_gif_image_1.0")
-                        var node = root.firstChild
-                        while (node.nodeName != "GraphicControlExtension") node = node.nextSibling
-                        assertEquals(
-                            holds[index],
-                            node.attributes
-                                .getNamedItem("delayTime")
-                                .nodeValue
-                                .toInt() * 10,
-                        )
-                    }
-                } finally {
-                    reader.dispose()
+            assertGifCycle(File(result.filePath), false, listOf(red, green, blue, green, red), listOf(100, 200, 300, 200, 100))
+        }
+
+    private fun assertGifCycle(
+        file: File,
+        loop: Boolean,
+        colors: List<Int>,
+        holds: List<Int>,
+    ) {
+        assertEquals(loop, file.readBytes().toString(Charsets.ISO_8859_1).contains("NETSCAPE2.0"))
+        val reader = ImageIO.getImageReadersByFormatName("gif").next()
+        ImageIO.createImageInputStream(file).use { input ->
+            try {
+                reader.input = input
+                assertEquals(colors.size, reader.getNumImages(true))
+                colors.forEachIndexed { index, color ->
+                    assertEquals(color, reader.read(index).getRGB(0, 0))
+                    val root = reader.getImageMetadata(index).getAsTree("javax_imageio_gif_image_1.0")
+                    var node = root.firstChild
+                    while (node.nodeName != "GraphicControlExtension") node = node.nextSibling
+                    assertEquals(
+                        holds[index],
+                        node.attributes
+                            .getNamedItem("delayTime")
+                            .nodeValue
+                            .toInt() * 10,
+                    )
                 }
+            } finally {
+                reader.dispose()
             }
         }
+    }
 
     @Test
     fun onionFramesExcludeAllPinsAndHiddenDrawings() =

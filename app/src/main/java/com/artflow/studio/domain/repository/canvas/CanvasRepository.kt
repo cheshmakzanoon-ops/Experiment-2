@@ -852,6 +852,8 @@ interface CanvasRepository {
      * Captures pixels, layer properties, selection and frame timing from one document revision.
      * [animationPlayback] filters all-frame requests before allocation, then records the encoded
      * cycle in [CanvasExportSnapshot.frameOrder]. Other all-frame requests retain every source frame.
+     * [animationLoopOverride] lets a file's repeat setting determine the last ping-pong hold
+     * without changing the original timeline. A null value follows the editor's playback settings.
      */
     suspend fun exportSnapshot(
         allFrames: Boolean,
@@ -860,6 +862,7 @@ interface CanvasRepository {
         preserveLayerMasks: Boolean = false,
         animationPlayback: Boolean = false,
         includeMaterials: Boolean = false,
+        animationLoopOverride: Boolean? = null,
     ): CanvasExportSnapshot
 
     /** Layer rasters alongside their properties, for PSD export. */

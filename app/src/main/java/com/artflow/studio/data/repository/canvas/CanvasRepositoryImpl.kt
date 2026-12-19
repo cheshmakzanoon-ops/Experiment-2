@@ -4192,15 +4192,17 @@ class CanvasRepositoryImpl
             preserveLayerMasks: Boolean,
             animationPlayback: Boolean,
             includeMaterials: Boolean,
+            animationLoopOverride: Boolean?,
         ): CanvasExportSnapshot {
             require(!animationPlayback || allFrames) { "Animation playback requires an all-frame snapshot" }
             val frozen = withState { Triple(currentSnapshot(), renderSettings(), activeSelection?.copy()) }
             val snapshot = frozen.first
             val frameLayers = snapshot.frames.map { it.layers }
             val frameIds = snapshot.frames.map { it.id }
+            val playback = animationLoopOverride?.let { snapshot.animation.copy(loop = it) } ?: snapshot.animation
             val requested =
                 when {
-                    animationPlayback -> AnimationPlayback.cycleIndices(frameIds, snapshot.animation)
+                    animationPlayback -> AnimationPlayback.cycleIndices(frameIds, playback)
                     allFrames -> snapshot.frames.indices.toList()
                     else -> listOf(snapshot.activeFrame)
                 }
@@ -4276,6 +4278,7 @@ class CanvasRepositoryImpl
                     CanvasExportSnapshot(
                         frames =
                             frames.mapIndexed { position, frame ->
+                                coroutineContext.ensureActive()
                                 val index = sourceIndices[position]
                                 val shown =
                                     withPinnedFrames(

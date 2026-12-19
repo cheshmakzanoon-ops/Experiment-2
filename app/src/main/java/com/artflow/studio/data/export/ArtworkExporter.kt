@@ -21,6 +21,7 @@ import com.artflow.studio.core.export.ExportError
 import com.artflow.studio.core.export.ExportFormat
 import com.artflow.studio.core.export.ExportNaming
 import com.artflow.studio.core.export.ExportOptions
+import com.artflow.studio.core.export.ExportRegion
 import com.artflow.studio.core.export.ExportResult
 import com.artflow.studio.core.export.FitMode
 import com.artflow.studio.core.export.GifEncoder
@@ -307,6 +308,7 @@ class ArtworkExporter
             frames: List<PixelBuffer>,
             delaysMs: List<Int>,
             options: ExportOptions,
+            selection: SelectionMask? = null,
         ): Result<ExportResult> =
             withContext(Dispatchers.Default) {
                 try {
@@ -315,8 +317,20 @@ class ArtworkExporter
                             ExportFailure(ExportError.NoFrames.message),
                         )
                     }
+                    // A finite ping-pong clip returns to, and holds, the first frame before stopping.
+                    require(frames.size <= ProjectStorage.MAX_FRAMES * 2 - 1) { "Too many frames to export" }
+                    require(delaysMs.size == frames.size) { "Every animation frame must have a duration" }
+                    val owner = currentCoroutineContext()
+                    val region =
+                        if (options.format.requiresAnimation) {
+                            ExportRegion.resolve(frames.distinct(), selection, options.area, owner::ensureActive)
+                        } else {
+                            null
+                        }
+                    owner.ensureActive()
                     val base = frames.first()
-                    val (targetWidth, targetHeight) = ExportNaming.resolveSize(base.width, base.height, options)
+                    val (targetWidth, targetHeight) =
+                        ExportNaming.resolveSize(region?.width ?: base.width, region?.height ?: base.height, options)
                     if (!com.artflow.studio.core.canvas.CanvasOperations
                             .isSizeSafe(targetWidth, targetHeight)
                     ) {
@@ -325,21 +339,24 @@ class ArtworkExporter
                         )
                     }
 
-                    // A finite ping-pong clip returns to, and holds, the first frame before stopping.
-                    require(frames.size <= ProjectStorage.MAX_FRAMES * 2 - 1) { "Too many frames to export" }
-                    require(delaysMs.size == frames.size) { "Every animation frame must have a duration" }
                     require(targetWidth.toLong() * targetHeight * 4L * frames.size <= Runtime.getRuntime().maxMemory() / 4) {
                         "The animation is too large for this device; reduce the output scale"
                     }
                     if (options.format.requiresAnimation) {
-                        AnimationExportMemory.requireFits(frames, targetWidth, targetHeight, options, memoryLimitBytes)
+                        AnimationExportMemory.requireFits(frames, targetWidth, targetHeight, options, memoryLimitBytes, region)
                     }
                     val fileName = ExportNaming.fileName(projectName, options)
-                    val owner = currentCoroutineContext()
 
                     fun prepared(index: Int): PixelBuffer {
                         owner.ensureActive()
-                        val frame = prepare(frames[index], targetWidth, targetHeight, options)
+                        val cropped =
+                            if (region == null) {
+                                frames[index]
+                            } else {
+                                ExportRegion.apply(frames[index], selection, options.area, region, owner::ensureActive)
+                            }
+                        owner.ensureActive()
+                        val frame = prepare(cropped, targetWidth, targetHeight, options)
                         owner.ensureActive()
                         return frame
                     }

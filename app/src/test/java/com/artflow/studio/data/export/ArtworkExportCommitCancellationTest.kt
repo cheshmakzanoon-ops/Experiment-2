@@ -1,10 +1,13 @@
 package com.artflow.studio.data.export
 
 import android.content.Context
+import com.artflow.studio.core.export.ExportArea
 import com.artflow.studio.core.export.ExportFormat
 import com.artflow.studio.core.export.ExportOptions
 import com.artflow.studio.core.export.ExportResult
+import com.artflow.studio.core.pixels.IntBounds
 import com.artflow.studio.core.pixels.PixelBuffer
+import com.artflow.studio.core.pixels.SelectionMask
 import com.artflow.studio.data.local.ProjectStorage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
@@ -13,6 +16,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -23,7 +27,9 @@ import org.mockito.ArgumentMatchers.eq
 import org.mockito.ArgumentMatchers.isNull
 import org.mockito.Mockito.doAnswer
 import org.mockito.Mockito.mock
+import org.mockito.Mockito.never
 import org.mockito.Mockito.spy
+import org.mockito.Mockito.verify
 import org.mockito.Mockito.`when`
 import java.io.File
 import java.io.FileOutputStream
@@ -58,6 +64,35 @@ class ArtworkExportCommitCancellationTest {
     @Test
     fun sequenceCancelledAfterWritingKeepsPreviousExportAndSourceFrames() =
         cancelledAnimation(afterSync = false, format = ExportFormat.FRAME_SEQUENCE)
+
+    @Test
+    fun cancellingSelectionOnFirstRowSkipsLaterRowsAndCropsAndKeepsPreviousFile() =
+        runBlocking {
+            val prior = byteArrayOf(9, 8, 7, 6)
+            val target = realStorage.saveExport(PROJECT, "Selected.png", prior)
+            val frames = frames().map { spy(it) }
+            val mask = spy(SelectionMask(24, 16, ByteArray(24 * 16) { 128.toByte() }))
+            val options = ExportOptions(ExportFormat.APNG, area = ExportArea.SELECTION, fileName = target.name)
+            val caller = Thread.currentThread()
+            lateinit var operation: Deferred<Result<ExportResult>>
+            doAnswer {
+                assertNotSame(caller, Thread.currentThread())
+                operation.cancel(CancellationException("Editor closed during selection crop"))
+                it.callRealMethod()
+            }.`when`(mask).coverageAt(0, 0)
+            operation =
+                async(start = CoroutineStart.LAZY) {
+                    exporter.exportAnimation(PROJECT, "Selected", frames, listOf(100, 250), options, mask)
+                }
+            val failure = runCatching { operation.await() }.exceptionOrNull()
+            operation.join()
+
+            assertTrue(failure is CancellationException)
+            verify(mask, never()).coverageAt(0, 1)
+            verify(frames[1], never()).crop(IntBounds(0, 0, 23, 15))
+            assertArrayEquals(prior, target.readBytes())
+            assertEquals(listOf(target.name), realStorage.exportsDir(PROJECT).list()!!.toList())
+        }
 
     @Test
     fun streamedFileCancelledAfterSyncKeepsPreviousExportAndEncoderSource() =

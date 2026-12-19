@@ -6,6 +6,7 @@ import com.artflow.studio.core.export.ExportNaming
 import com.artflow.studio.core.export.ExportOptions
 import com.artflow.studio.core.export.FitMode
 import com.artflow.studio.core.pixels.ImportMemoryBudget
+import com.artflow.studio.core.pixels.IntBounds
 import com.artflow.studio.core.pixels.PixelBuffer
 
 /** Additional memory for one frame while the editor's source snapshots are already live. */
@@ -19,6 +20,7 @@ internal object AnimationExportMemory {
         height: Int,
         options: ExportOptions,
         limitBytes: Long,
+        crop: IntBounds? = null,
     ) {
         val available = minOf(limitBytes, ImportMemoryBudget.currentBytes())
         val pixels = width.toLong() * height
@@ -39,17 +41,27 @@ internal object AnimationExportMemory {
             }
         val matte = if (options.flattenOntoBackground && options.format != ExportFormat.MP4) pixels * 4 else 0L
         for (frame in frames) {
-            val conversion = if (options.colorProfile != options.outputProfile) frame.size * 4L else 0L
-            val resized = frame.width != width || frame.height != height
+            if (crop != null) {
+                require(!crop.isEmpty && crop.left >= 0 && crop.top >= 0 && crop.right < frame.width && crop.bottom < frame.height) {
+                    "Animation crop must fit every source frame"
+                }
+            }
+            val sourceWidth = crop?.width ?: frame.width
+            val sourceHeight = crop?.height ?: frame.height
+            val sourceBytes = sourceWidth.toLong() * sourceHeight * 4
+            // A selection always needs its own pixels, including when the mask spans the full canvas.
+            val cropBytes = if (crop == null) 0L else sourceBytes
+            val conversion = if (options.colorProfile != options.outputProfile) sourceBytes else 0L
+            val resized = sourceWidth != width || sourceHeight != height
             if (resized) {
-                val placement = ExportNaming.applyFit(frame.width, frame.height, width, height, options.fitMode)
+                val placement = ExportNaming.applyFit(sourceWidth, sourceHeight, width, height, options.fitMode)
                 require(CanvasOperations.isSizeSafe(placement.drawWidth, placement.drawHeight)) { MESSAGE }
                 val draw = placement.drawWidth.toLong() * placement.drawHeight * 4
                 val fit = if (options.fitMode == FitMode.STRETCH) 0L else pixels * 4
-                require(conversion + draw + fit <= available) { MESSAGE }
+                require(cropBytes + conversion + draw + fit <= available) { MESSAGE }
             }
             val prepared = if (resized) pixels * 4 else conversion
-            require(prepared + matte + workspace <= available) { MESSAGE }
+            require(cropBytes + prepared + matte + workspace <= available) { MESSAGE }
         }
     }
 }

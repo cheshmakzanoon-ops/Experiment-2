@@ -11,13 +11,18 @@ object ExportRegion {
         frames: List<PixelBuffer>,
         selection: SelectionMask?,
         area: ExportArea,
+        checkActive: () -> Unit = {},
     ): IntBounds? =
         when (area) {
             ExportArea.SELECTION -> requireNotNull(selection?.bounds()) { "Select some pixels before exporting a selection" }
             ExportArea.CONTENT_BOUNDS ->
-                requireNotNull(frames.mapNotNull { it.contentBounds() }.reduceOrNull { a, b -> a.union(b) }) {
-                    "There is no visible artwork to trim"
-                }
+                requireNotNull(
+                    frames
+                        .mapNotNull {
+                            checkActive()
+                            it.contentBounds()
+                        }.reduceOrNull { a, b -> a.union(b) },
+                ) { "There is no visible artwork to trim" }
             else -> null
         }
 
@@ -27,6 +32,7 @@ object ExportRegion {
         selection: SelectionMask?,
         area: ExportArea,
         bounds: IntBounds?,
+        checkActive: () -> Unit = {},
     ): PixelBuffer {
         if (area != ExportArea.SELECTION) return bounds?.let { source.crop(it) } ?: source
         val mask = requireNotNull(selection)
@@ -35,6 +41,7 @@ object ExportRegion {
         require(!region.isEmpty) { "The selection is outside the canvas" }
         val output = source.crop(region)
         for (y in 0 until output.height) {
+            checkActive()
             for (x in 0 until output.width) {
                 val index = y * output.width + x
                 output.pixels[index] = Channels.scaleAlpha(output.pixels[index], mask.coverageAt(x + region.left, y + region.top) / 255f)
