@@ -217,27 +217,24 @@ internal object Mp4Encoder {
         check(image.width >= width && image.height >= height) { "The encoder input is smaller than the artwork" }
         val matte = background or (0xFF shl 24)
         val videoMatte = Bt709VideoColor.fromSrgb(matte)
-        val pixels = IntArray(width * height) { videoMatte }
-        for (y in 0 until frame.height) {
-            currentCoroutineContext().ensureActive()
-            for (x in 0 until frame.width) {
-                val opaqueSrgb = BlendModes.sourceOver(matte, frame.pixels[y * frame.width + x])
-                pixels[y * width + x] = Bt709VideoColor.fromSrgb(opaqueSrgb)
-            }
-        }
+        // YUV 4:2:0 needs only two transferred rows at a time, including odd-edge padding.
+        val rows = IntArray(width * 2)
         val luma = PlaneWriter(image.planes[0])
         val u = PlaneWriter(image.planes[1])
         val v = PlaneWriter(image.planes[2])
         for (y in 0 until height) {
             currentCoroutineContext().ensureActive()
-            for (x in 0 until width) {
-                luma.put(x, y, Bt709VideoColor.luma(pixels[y * width + x]))
+            val start = (y % 2) * width
+            val contentWidth = if (y < frame.height) frame.width else 0
+            for (x in 0 until contentWidth) {
+                val opaqueSrgb = BlendModes.sourceOver(matte, frame.pixels[y * frame.width + x])
+                rows[start + x] = Bt709VideoColor.fromSrgb(opaqueSrgb)
             }
-        }
-        for (y in 0 until height step 2) {
-            currentCoroutineContext().ensureActive()
+            rows.fill(videoMatte, start + contentWidth, start + width)
+            for (x in 0 until width) luma.put(x, y, Bt709VideoColor.luma(rows[start + x]))
+            if (y % 2 == 0) continue
             for (x in 0 until width step 2) {
-                val rgb = Bt709VideoColor.average2x2(pixels, width, x, y)
+                val rgb = Bt709VideoColor.average2x2(rows, width, x, 0)
                 u.put(x / 2, y / 2, Bt709VideoColor.chromaBlue(rgb))
                 v.put(x / 2, y / 2, Bt709VideoColor.chromaRed(rgb))
             }

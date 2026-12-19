@@ -26,6 +26,7 @@ import com.artflow.studio.core.export.FitMode
 import com.artflow.studio.core.export.GifEncoder
 import com.artflow.studio.core.export.LayerMaskExport
 import com.artflow.studio.core.export.PdfPageSize
+import com.artflow.studio.core.export.PngCodec
 import com.artflow.studio.core.export.ProcreateWriter
 import com.artflow.studio.core.export.PsdCodec
 import com.artflow.studio.core.export.PsdFolders
@@ -299,9 +300,7 @@ class ArtworkExporter
                 }
             }
 
-        /**
-         * Exports an animation: GIF, MP4, a zipped PNG sequence, or the current frame as a still.
-         */
+        /** Animation encoders request prepared frames on demand. Multipage PDF still needs the complete page list. */
         suspend fun exportAnimation(
             projectId: Long,
             projectName: String,
@@ -332,60 +331,60 @@ class ArtworkExporter
                     require(targetWidth.toLong() * targetHeight * 4L * frames.size <= Runtime.getRuntime().maxMemory() / 4) {
                         "The animation is too large for this device; reduce the output scale"
                     }
-                    val prepared =
-                        frames.map {
-                            currentCoroutineContext().ensureActive()
-                            prepare(it, targetWidth, targetHeight, options)
-                        }
+                    if (options.format.requiresAnimation) {
+                        AnimationExportMemory.requireFits(frames, targetWidth, targetHeight, options, memoryLimitBytes)
+                    }
                     val fileName = ExportNaming.fileName(projectName, options)
+                    val owner = currentCoroutineContext()
+
+                    fun prepared(index: Int): PixelBuffer {
+                        owner.ensureActive()
+                        val frame = prepare(frames[index], targetWidth, targetHeight, options)
+                        owner.ensureActive()
+                        return frame
+                    }
 
                     val file =
-                        if (options.format == ExportFormat.MP4) {
-                            exportMp4(projectId, fileName, prepared, delaysMs, options)
-                        } else {
-                            val bytes =
-                                when (options.format) {
-                                    ExportFormat.GIF -> {
-                                        buildGif(prepared, delaysMs, options)
-                                    }
-
-                                    ExportFormat.APNG -> {
-                                        ApngEncoder.encode(
-                                            prepared.map { BitmapPixelBridge.toPngBytes(flatten(it, options), options.dpi) },
-                                            delaysMs,
-                                            loops = if (options.gifLoop) 0 else 1,
-                                        )
-                                    }
-
-                                    ExportFormat.FRAME_SEQUENCE -> {
-                                        buildFrameSequenceZip(prepared, projectName, options)
-                                    }
-
-                                    ExportFormat.PNG -> {
-                                        BitmapPixelBridge.toPngBytes(flatten(prepared.first(), options), options.dpi, options.outputProfile)
-                                    }
-
-                                    ExportFormat.JPEG -> {
-                                        BitmapPixelBridge.toJpegBytes(
-                                            flatten(prepared.first(), options),
-                                            options.quality,
-                                            options.outputBackground,
-                                            options.dpi,
-                                            options.outputProfile,
-                                        )
-                                    }
-
-                                    ExportFormat.PDF -> {
-                                        buildPdf(prepared, options)
-                                    }
-
-                                    else -> {
-                                        return@withContext Result.failure(
-                                            ExportFailure(ExportError.UnsupportedFormat(options.format).message),
-                                        )
-                                    }
+                        when (options.format) {
+                            ExportFormat.MP4 -> {
+                                exportMp4(projectId, fileName, targetWidth, targetHeight, delaysMs, options, ::prepared)
+                            }
+                            ExportFormat.GIF, ExportFormat.APNG, ExportFormat.FRAME_SEQUENCE -> {
+                                storage.writeExport(projectId, fileName) { output ->
+                                    writeAnimation(
+                                        output,
+                                        projectName,
+                                        targetWidth,
+                                        targetHeight,
+                                        delaysMs,
+                                        options,
+                                        owner::ensureActive,
+                                    ) { index -> flatten(prepared(index), options) }
                                 }
-                            storage.saveExport(projectId, fileName, bytes)
+                            }
+                            ExportFormat.PNG -> {
+                                val bytes = BitmapPixelBridge.toPngBytes(flatten(prepared(0), options), options.dpi, options.outputProfile)
+                                storage.saveExport(projectId, fileName, bytes)
+                            }
+                            ExportFormat.JPEG -> {
+                                val bytes =
+                                    BitmapPixelBridge.toJpegBytes(
+                                        flatten(prepared(0), options),
+                                        options.quality,
+                                        options.outputBackground,
+                                        options.dpi,
+                                        options.outputProfile,
+                                    )
+                                storage.saveExport(projectId, fileName, bytes)
+                            }
+                            ExportFormat.PDF -> {
+                                storage.saveExport(projectId, fileName, buildPdf(frames.indices.map(::prepared), options))
+                            }
+                            else -> {
+                                return@withContext Result.failure(
+                                    ExportFailure(ExportError.UnsupportedFormat(options.format).message),
+                                )
+                            }
                         }
                     val result =
                         ExportResult(
@@ -395,9 +394,16 @@ class ArtworkExporter
                             byteCount = file.length(),
                             width = if (options.format == ExportFormat.MP4) (targetWidth + 1) and -2 else targetWidth,
                             height = if (options.format == ExportFormat.MP4) (targetHeight + 1) and -2 else targetHeight,
-                            frameCount = prepared.size,
+                            frameCount = frames.size,
+                            warning =
+                                if (options.format == ExportFormat.GIF && delaysMs.any { it < GifEncoder.MIN_DELAY_MS }) {
+                                    "This GIF holds each frame for at least ${GifEncoder.MIN_DELAY_MS} ms. " +
+                                        "Choose Animated PNG or MP4 to keep shorter holds."
+                                } else {
+                                    null
+                                },
                         )
-                    Timber.d("Exported ${options.format} (${result.sizeLabel}, ${prepared.size} frames)")
+                    Timber.d("Exported ${options.format} (${result.sizeLabel}, ${frames.size} frames)")
                     Result.success(result)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
@@ -808,30 +814,53 @@ class ArtworkExporter
             )
         }
 
-        private fun buildGif(
-            frames: List<PixelBuffer>,
+        private fun writeAnimation(
+            output: OutputStream,
+            projectName: String,
+            width: Int,
+            height: Int,
             delaysMs: List<Int>,
             options: ExportOptions,
-        ): ByteArray {
-            val width = frames.first().width
-            val height = frames.first().height
-            val argbFrames =
-                frames.map { frame ->
-                    if (options.flattenOntoBackground) {
-                        flatten(frame, options).pixels
-                    } else {
-                        frame.pixels
+            checkActive: () -> Unit,
+            frameAt: (Int) -> PixelBuffer,
+        ) {
+            when (options.format) {
+                ExportFormat.GIF ->
+                    GifEncoder.write(
+                        output,
+                        width,
+                        height,
+                        delaysMs,
+                        loop = options.gifLoop,
+                        matteColor = options.outputBackground,
+                        keepTransparency = options.keepGifTransparency && !options.flattenOntoBackground,
+                        checkActive = checkActive,
+                    ) { index -> frameAt(index).pixels }
+                ExportFormat.APNG ->
+                    ApngEncoder.write(
+                        output,
+                        width,
+                        height,
+                        delaysMs,
+                        loops = if (options.gifLoop) 0 else 1,
+                        dpi = options.dpi,
+                        profile = options.outputProfile,
+                        checkActive = checkActive,
+                        frameAt = frameAt,
+                    )
+                ExportFormat.FRAME_SEQUENCE ->
+                    ZipOutputStream(output).use { zip ->
+                        val prefix = ExportNaming.sanitize(projectName).ifEmpty { "ArtFlow" }
+                        for (index in delaysMs.indices) {
+                            checkActive()
+                            val number = (index + 1).toString().padStart(4, '0')
+                            zip.putNextEntry(ZipEntry("${prefix}_$number.png"))
+                            PngCodec.write(zip, frameAt(index), options.dpi, options.outputProfile, checkActive)
+                            zip.closeEntry()
+                        }
                     }
-                }
-            return GifEncoder.encode(
-                frames = argbFrames,
-                width = width,
-                height = height,
-                delaysMs = delaysMs,
-                loop = options.gifLoop,
-                matteColor = options.outputBackground,
-                keepTransparency = options.keepGifTransparency && !options.flattenOntoBackground,
-            )
+                else -> error("Unsupported animated image format")
+            }
         }
 
         /** Procreate's Share Layers > PNG files: every layer as its own PNG, plus the composite. */
@@ -858,38 +887,31 @@ class ArtworkExporter
             return out.toByteArray()
         }
 
-        private fun buildFrameSequenceZip(
-            frames: List<PixelBuffer>,
-            projectName: String,
-            options: ExportOptions,
-        ): ByteArray {
-            val out = ByteArrayOutputStream()
-            ZipOutputStream(out).use { zip ->
-                val prefix = ExportNaming.sanitize(projectName).ifEmpty { "ArtFlow" }
-                frames.forEachIndexed { index, frame ->
-                    val entry = ZipEntry("%s_%04d.png".format(prefix, index + 1))
-                    zip.putNextEntry(entry)
-                    zip.write(BitmapPixelBridge.toPngBytes(flatten(frame, options), options.dpi))
-                    zip.closeEntry()
-                }
-            }
-            return out.toByteArray()
-        }
-
         /** The encoder preserves every source pixel and pads odd dimensions instead of shrinking. */
         private suspend fun exportMp4(
             projectId: Long,
             fileName: String,
-            frames: List<PixelBuffer>,
+            width: Int,
+            height: Int,
             delaysMs: List<Int>,
             options: ExportOptions,
+            frameAt: (Int) -> PixelBuffer,
         ): File =
             withContext(Dispatchers.IO) {
                 // Keep ownership inside this dispatcher: cancellation of a handoff must not lose
                 // the temporary path before its cleanup block has been entered.
                 val tempFile = File.createTempFile("artflow-video", ".mp4", context.cacheDir)
                 try {
-                    withContext(Dispatchers.Default) { Mp4Encoder.encode(tempFile, frames, delaysMs, options) }
+                    withContext(Dispatchers.Default) {
+                        Mp4Encoder.encode(
+                            tempFile,
+                            (width + 1) and -2,
+                            (height + 1) and -2,
+                            delaysMs.size,
+                            delaysMs,
+                            options,
+                        ) { frameAt(it) }
+                    }
                     storage.saveExportFromFile(projectId, fileName, tempFile)
                 } finally {
                     tempFile.delete()

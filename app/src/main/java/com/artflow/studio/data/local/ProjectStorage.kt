@@ -13,12 +13,14 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import timber.log.Timber
+import java.io.BufferedOutputStream
 import java.io.ByteArrayInputStream
 import java.io.DataInputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
+import java.io.OutputStream
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.StandardCopyOption
@@ -1045,21 +1047,41 @@ class ProjectStorage
             projectId: Long,
             fileName: String,
             bytes: ByteArray,
+        ): File {
+            require(bytes.isNotEmpty()) { "The export is empty" }
+            val coroutine = currentCoroutineContext()
+            return writeExport(projectId, fileName) { out ->
+                var offset = 0
+                while (offset < bytes.size) {
+                    coroutine.ensureActive()
+                    val count = minOf(DEFAULT_BUFFER_SIZE, bytes.size - offset)
+                    out.write(bytes, offset, count)
+                    offset += count
+                }
+            }
+        }
+
+        /** Stream directly into the atomic staging file. Only a completed, nonempty export can replace the old one. */
+        internal suspend fun writeExport(
+            projectId: Long,
+            fileName: String,
+            writer: (OutputStream) -> Unit,
         ): File =
             withContext(ioDispatcher) {
                 require(fileName.isNotBlank() && fileName.length <= 180 && fileName !in setOf(".", "..")) { "Invalid export filename" }
                 require(fileName.none { it == '/' || it == '\\' || it.code < 32 }) { "Export filename must not contain a path" }
-                require(bytes.isNotEmpty()) { "The export is empty" }
                 val coroutine = currentCoroutineContext()
                 val file = File(exportsDir(projectId), fileName)
                 writeAtomically(file, null, beforeCommit = coroutine::ensureActive) { out ->
-                    var offset = 0
-                    while (offset < bytes.size) {
-                        coroutine.ensureActive()
-                        val count = minOf(DEFAULT_BUFFER_SIZE, bytes.size - offset)
-                        out.write(bytes, offset, count)
-                        offset += count
-                    }
+                    coroutine.ensureActive()
+                    // A ZIP writer closes its delegate. Keep the descriptor open for sync in writeAtomically.
+                    val stream =
+                        object : BufferedOutputStream(out) {
+                            override fun close() = flush()
+                        }
+                    writer(stream)
+                    stream.flush()
+                    require(out.channel.size() > 0L) { "The export is empty" }
                 }
                 file
             }

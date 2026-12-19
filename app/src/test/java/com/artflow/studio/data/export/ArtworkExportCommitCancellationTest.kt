@@ -53,6 +53,13 @@ class ArtworkExportCommitCancellationTest {
     fun animationCancelledAfterSyncKeepsPreviousExportAndSourceFrames() = cancelledAnimation(afterSync = true)
 
     @Test
+    fun apngCancelledAfterSyncKeepsPreviousExportAndSourceFrames() = cancelledAnimation(afterSync = true, format = ExportFormat.APNG)
+
+    @Test
+    fun sequenceCancelledAfterWritingKeepsPreviousExportAndSourceFrames() =
+        cancelledAnimation(afterSync = false, format = ExportFormat.FRAME_SEQUENCE)
+
+    @Test
     fun streamedFileCancelledAfterSyncKeepsPreviousExportAndEncoderSource() =
         runBlocking {
             val prior = byteArrayOf(9, 8, 7, 6)
@@ -115,41 +122,43 @@ class ArtworkExportCommitCancellationTest {
             assertEquals(listOf(target.name), realStorage.exportsDir(PROJECT).list()!!.toList())
         }
 
-    private fun cancelledAnimation(afterSync: Boolean) =
-        runBlocking {
-            val frames = frames()
-            val originals = frames.map { it.pixels.copyOf() }
-            val prior = byteArrayOf(9, 8, 7, 6)
-            val target = realStorage.saveExport(PROJECT, "Animation.gif", prior)
-            lateinit var operation: Deferred<Result<ExportResult>>
-            var stagedBytes = 0L
-            var reachedCommit = false
-            interceptPublication(
-                target,
-                afterWrite = {
-                    stagedBytes = it.channel.size()
-                    if (!afterSync) operation.cancel(CancellationException("Editor closed during export write"))
-                },
-                beforeCommit = {
-                    reachedCommit = true
-                    if (afterSync) operation.cancel(CancellationException("Editor closed during file sync"))
-                },
-            )
-            operation =
-                async(start = CoroutineStart.LAZY) {
-                    exporter.exportAnimation(PROJECT, "Animation", frames, listOf(100, 250), options())
-                }
-            operation.start()
-            val failure = runCatching { operation.await() }.exceptionOrNull()
-            operation.join()
+    private fun cancelledAnimation(
+        afterSync: Boolean,
+        format: ExportFormat = ExportFormat.GIF,
+    ) = runBlocking {
+        val frames = frames()
+        val originals = frames.map { it.pixels.copyOf() }
+        val prior = byteArrayOf(9, 8, 7, 6)
+        val target = realStorage.saveExport(PROJECT, "Animation.${format.extension}", prior)
+        lateinit var operation: Deferred<Result<ExportResult>>
+        var stagedBytes = 0L
+        var reachedCommit = false
+        interceptPublication(
+            target,
+            afterWrite = {
+                stagedBytes = it.channel.size()
+                if (!afterSync) operation.cancel(CancellationException("Editor closed during export write"))
+            },
+            beforeCommit = {
+                reachedCommit = true
+                if (afterSync) operation.cancel(CancellationException("Editor closed during file sync"))
+            },
+        )
+        operation =
+            async(start = CoroutineStart.LAZY) {
+                exporter.exportAnimation(PROJECT, "Animation", frames, listOf(100, 250), ExportOptions(format, fileName = target.name))
+            }
+        operation.start()
+        val failure = runCatching { operation.await() }.exceptionOrNull()
+        operation.join()
 
-            assertTrue(failure is CancellationException)
-            assertTrue("The real GIF must be written before cancellation", stagedBytes > prior.size)
-            assertTrue("The final cancellation check must run after sync", reachedCommit)
-            assertArrayEquals(prior, target.readBytes())
-            assertEquals(listOf(target.name), realStorage.exportsDir(PROJECT).list()!!.toList())
-            frames.forEachIndexed { index, frame -> assertArrayEquals(originals[index], frame.pixels) }
-        }
+        assertTrue(failure is CancellationException)
+        assertTrue("The real $format must be written before cancellation", stagedBytes > prior.size)
+        assertTrue("The final cancellation check must run after sync", reachedCommit)
+        assertArrayEquals(prior, target.readBytes())
+        assertEquals(listOf(target.name), realStorage.exportsDir(PROJECT).list()!!.toList())
+        frames.forEachIndexed { index, frame -> assertArrayEquals(originals[index], frame.pixels) }
+    }
 
     /** Wraps only the caller's callbacks; the real atomic helper still owns the complete write. */
     private fun interceptPublication(

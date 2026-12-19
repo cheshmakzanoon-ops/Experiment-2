@@ -1,20 +1,25 @@
 package com.artflow.studio.presentation.ui.viewmodel
 
 import android.content.Context
+import com.artflow.studio.core.color.ColorProfile
 import com.artflow.studio.core.export.ExportArea
 import com.artflow.studio.core.export.ExportFormat
 import com.artflow.studio.core.export.ExportOptions
 import com.artflow.studio.core.pixels.PixelBuffer
 import com.artflow.studio.data.export.ArtworkExporter
+import com.artflow.studio.data.export.TimelapseRecorder
 import com.artflow.studio.data.local.ProjectStorage
 import com.artflow.studio.data.repository.canvas.CanvasRepositoryImpl
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -24,7 +29,12 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import org.mockito.Mockito.mock
 import org.mockito.Mockito.`when`
+import java.awt.color.ICC_Profile
+import java.awt.color.ICC_ProfileRGB
 import java.io.File
+import java.nio.ByteBuffer
+import java.util.zip.InflaterInputStream
+import java.util.zip.ZipFile
 import javax.imageio.ImageIO
 
 /** The production editor export route, including a real atomic file write and independent GIF decoding. */
@@ -64,6 +74,113 @@ class RenderedAnimationExportTest {
     }
 
     @Test
+    fun editorPreservesDisplayP3ChannelsAndDpiInAnimatedPngAndAllFramesPng() =
+        runTest {
+            val id = repository.createCanvas(16, 8, 300)
+            assertTrue(repository.setColorProfile(ColorProfile.DISPLAY_P3, undoable = false))
+            val colours = listOf(0xFFFF7030.toInt(), 0xFF43C070.toInt(), 0xFF4067CD.toInt())
+            val holds = listOf(16, 217, 10_000)
+            colours.forEachIndexed { index, colour ->
+                if (index > 0) repository.addFrame(false)
+                val pixels = PixelBuffer.filled(16, 8, colour).also { it.pixels[index] = 0 }
+                assertTrue(repository.setLayerPixels(repository.getActiveLayerId(), pixels, "Paint wide gamut frame"))
+                repository.setFrameDuration(index, holds[index])
+            }
+            val before = repository.timeline.value
+            val state = MutableStateFlow<ExportUiState>(ExportUiState.Idle)
+            val controller =
+                CanvasExportController(repository, exporter, mock(TimelapseRecorder::class.java), state, this, { id to "Wide" }, {})
+
+            suspend fun exported(format: ExportFormat): File {
+                controller.export(ExportOptions(format = format, area = ExportArea.ALL_FRAMES, dpi = 300, gifLoop = false))
+                val outcome = state.first { it !is ExportUiState.Running }
+                check(outcome is ExportUiState.Done) { "Could not export $format: $outcome" }
+                assertEquals(colours.size, outcome.result.frameCount)
+                return File(outcome.result.filePath)
+            }
+
+            val images =
+                ZipFile(exported(ExportFormat.PNG)).use { zip ->
+                    val entries = zip.entries().toList()
+                    assertEquals(listOf("Wide_0001.png", "Wide_0002.png", "Wide_0003.png"), entries.map { it.name })
+                    entries.mapIndexed { index, entry ->
+                        val png = zip.getInputStream(entry).use { it.readBytes() }
+                        val image = ImageIO.read(png.inputStream())
+                        val colour = colours[index]
+                        val rgba = intArrayOf(colour shr 16 and 255, colour shr 8 and 255, colour and 255, 255)
+                        assertArrayEquals(rgba, image.raster.getPixel(15, 7, IntArray(4)))
+                        assertEquals(0, image.raster.getSample(index, 0, 3))
+                        checkedP3Chunks(png).single { it.first == "IDAT" }.second
+                    }
+                }
+            val animation = checkedP3Chunks(exported(ExportFormat.APNG).readBytes())
+            val control = ByteBuffer.wrap(animation.single { it.first == "acTL" }.second)
+            assertEquals(3, control.int)
+            assertEquals(1, control.int)
+            val controls = animation.filter { it.first == "fcTL" }
+            assertEquals(holds.size, controls.size)
+            controls.forEachIndexed { index, (_, bytes) ->
+                val frame = ByteBuffer.wrap(bytes)
+                assertEquals(holds[index], frame.getShort(20).toInt())
+                assertEquals(1000, frame.getShort(22).toInt())
+                assertEquals(0, frame.get(25).toInt()) // Source replacement clears the moving transparent pixel.
+            }
+            val data = animation.filter { it.first == "IDAT" || it.first == "fdAT" }
+            assertEquals(listOf("IDAT", "fdAT", "fdAT"), data.map { it.first })
+            data.forEachIndexed { index, (_, bytes) ->
+                assertArrayEquals(images[index], if (index == 0) bytes else bytes.copyOfRange(4, bytes.size))
+            }
+            assertEquals(before, repository.timeline.value)
+            assertEquals(ColorProfile.DISPLAY_P3, repository.getColorProfile())
+        }
+
+    /** The JDK parses the actual compressed ICC payload. Check its D50-adapted Display P3 primaries. */
+    private fun checkedP3Chunks(bytes: ByteArray): List<Pair<String, ByteArray>> {
+        val input = ByteBuffer.wrap(bytes, 8, bytes.size - 8)
+        val chunks = mutableListOf<Pair<String, ByteArray>>()
+        while (input.hasRemaining()) {
+            val size = input.int
+            val type = ByteArray(4).also { input.get(it) }.decodeToString()
+            require(size in 0..input.remaining() - 4)
+            chunks += type to ByteArray(size).also { input.get(it) }
+            input.int // CRC is independently checked in ApngMetadataRegressionTest.
+        }
+        val density = ByteBuffer.wrap(chunks.single { it.first == "pHYs" }.second)
+        assertEquals(11811, density.int)
+        assertEquals(11811, density.int)
+        val icc = chunks.single { it.first == "iCCP" }.second
+        val offset = icc.indexOf(0) + 2
+        val profile = InflaterInputStream(icc.inputStream(offset, icc.size - offset)).use { ICC_Profile.getInstance(it) }
+        val matrix = (profile as ICC_ProfileRGB).matrix
+        assertEquals(0.5151f, matrix[0][0], 0.0001f)
+        assertEquals(0.6922f, matrix[1][1], 0.0001f)
+        assertEquals(0.7841f, matrix[2][2], 0.0001f)
+        return chunks
+    }
+
+    @Test
+    fun shortGifHoldsReportThePlaybackLimitAndUseTwoCentiseconds() =
+        runTest {
+            frame(0xFF3060E0.toInt(), 0, first = true)
+            frame(0xFFFF7020.toInt(), 1)
+            assertTrue(repository.setFrameDuration(0, 16))
+            val result = renderedExport(repository, exporter, 1L, "Fast", ExportOptions(ExportFormat.GIF)).getOrThrow()
+            assertTrue(result.warning?.contains("20 ms") == true)
+            val reader = ImageIO.getImageReadersByFormatName("gif").next()
+            ImageIO.createImageInputStream(File(result.filePath)).use { input ->
+                try {
+                    reader.input = input
+                    val root = reader.getImageMetadata(0).getAsTree("javax_imageio_gif_image_1.0")
+                    var node = root.firstChild
+                    while (node.nodeName != "GraphicControlExtension") node = node.nextSibling
+                    assertEquals("2", node.attributes.getNamedItem("delayTime").nodeValue)
+                } finally {
+                    reader.dispose()
+                }
+            }
+        }
+
+    @Test
     fun gifMatchesTheVisiblePingPongCycleWithMultiplePinsAndHolds() =
         runTest {
             val red = 0xFFFF0000.toInt()
@@ -101,6 +218,7 @@ class RenderedAnimationExportTest {
                     ExportOptions(format = ExportFormat.GIF, area = ExportArea.ALL_FRAMES),
                 ).getOrThrow()
             assertEquals(4, result.frameCount)
+            assertEquals(null, result.warning)
             assertEquals(before, repository.timeline.value)
             val reader = ImageIO.getImageReadersByFormatName("gif").next()
             ImageIO.createImageInputStream(File(result.filePath)).use { input ->

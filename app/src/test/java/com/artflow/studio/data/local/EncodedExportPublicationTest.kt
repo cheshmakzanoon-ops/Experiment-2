@@ -17,6 +17,7 @@ import org.junit.rules.TemporaryFolder
 import org.mockito.Mockito.mock
 import org.mockito.Mockito.`when`
 import java.io.File
+import java.io.IOException
 import java.security.MessageDigest
 
 /** Uses real source, atomic staging and destination files; no encoded-file-sized test arrays. */
@@ -31,6 +32,29 @@ class EncodedExportPublicationTest {
         `when`(context.filesDir).thenReturn(temporary.newFolder("files"))
         storage = ProjectStorage(context)
     }
+
+    @Test
+    fun emptyAndPartiallyWrittenStreamsCannotReplaceTheExistingExport() =
+        runBlocking {
+            val prior = byteArrayOf(4, 5, 6)
+            val target = storage.saveExport(projectId, "Frames.zip", prior)
+            val empty = runCatching { storage.writeExport(projectId, target.name) {} }.exceptionOrNull()
+            assertTrue(empty is IllegalArgumentException)
+            val failure = IOException("No space for the final frame")
+            val interrupted =
+                runCatching {
+                    storage.writeExport(projectId, target.name) { stream ->
+                        stream.write(ByteArray(32 * 1024))
+                        stream.flush()
+                        assertArrayEquals(prior, target.readBytes())
+                        throw failure
+                    }
+                }.exceptionOrNull()
+            assertTrue(interrupted is IOException)
+            assertEquals(failure.message, interrupted?.message)
+            assertArrayEquals(prior, target.readBytes())
+            assertEquals(listOf(target.name), storage.exportsDir(projectId).list()!!.toList())
+        }
 
     @Test
     fun publishesManyChunksExactlyAndKeepsSourceOwnedByTheEncoder() =
