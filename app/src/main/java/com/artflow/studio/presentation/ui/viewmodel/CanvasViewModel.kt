@@ -46,7 +46,6 @@ import com.artflow.studio.domain.model.layer.LayerEffects
 import com.artflow.studio.domain.model.settings.AppSettings
 import com.artflow.studio.domain.model.settings.PressureAndSmoothing
 import com.artflow.studio.domain.repository.ProjectRepository
-import com.artflow.studio.domain.repository.canvas.CanvasInvalidationEvent
 import com.artflow.studio.domain.repository.canvas.CanvasRepository
 import com.artflow.studio.domain.repository.settings.SettingsRepository
 import com.artflow.studio.presentation.ui.components.canvas.EditorInput
@@ -257,7 +256,6 @@ class CanvasViewModel
                     refreshLayers()
                     refreshHistory()
                     refreshSelection()
-                    savedSelections.refresh()
                     startObserving()
                     startAutosave()
                 },
@@ -346,7 +344,6 @@ class CanvasViewModel
                         refreshLayers()
                         refreshHistory()
                         refreshSelection()
-                        savedSelections.refresh()
                         val recordingRequest = timelapseControlRequest
                         val recording = timelapse.isRecording(projectId)
                         if (recordingRequest === timelapseControlRequest) _timelapseRecording.value = recording
@@ -437,16 +434,9 @@ class CanvasViewModel
             observationJob =
                 viewModelScope.launch(editorErrors) {
                     _contentRevision.value = canvasRepository.contentRevision
-                    canvasRepository.observeCanvasInvalidation().collect { event ->
+                    canvasRepository.observeCanvasInvalidation().collect {
                         _contentRevision.value = canvasRepository.contentRevision
-                        when (event) {
-                            is CanvasInvalidationEvent.LayersChanged -> refreshLayers()
-                            is CanvasInvalidationEvent.FrameChanged -> {
-                                refreshLayers()
-                                refreshUiStateFrames()
-                            }
-                            else -> refreshLayers()
-                        }
+                        refreshLayers()
                         refreshHistory()
                         _dirty.value = canvasRepository.hasUnsavedChanges()
                         if (canvasRepository.contentRevision != timelapseRevision) timelapseRequests.tryEmit(Unit)
@@ -508,6 +498,7 @@ class CanvasViewModel
          * full-canvas bitmap; at 4096 x 3072 that is over 100 MiB of allocation for an unchanged selection.
          */
         private fun refreshSelection() {
+            savedSelections.refreshIfChanged()
             val revision = canvasRepository.selectionRevision
             if (revision >= 0 && revision == shownSelectionRevision) return
             shownSelectionRevision = revision
@@ -518,7 +509,7 @@ class CanvasViewModel
         private fun refreshUiStateFrames() {
             val state = _uiState.value
             if (state is CanvasUiState.Ready) {
-                val frames = canvasRepository.frames().size
+                val frames = canvasRepository.timeline.value.frames.size
                 val size = canvasRepository.getCanvasSize()
                 _uiState.value =
                     state.copy(

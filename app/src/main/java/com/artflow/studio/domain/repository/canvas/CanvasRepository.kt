@@ -399,6 +399,9 @@ interface CanvasRepository {
      */
     fun savedSelections(): List<SelectionMask> = emptyList()
 
+    /** A new value signals a change to the saved slots, including transforms and history traversal. */
+    val savedSelectionRevision: Long get() = -1L
+
     /** Replaces the saved-selection slots; the next document save stores them with the artwork. */
     fun setSavedSelections(masks: List<SelectionMask>) = Unit
 

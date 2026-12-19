@@ -18,15 +18,23 @@ class SavedSelections(
     private val onRestored: () -> Unit,
 ) {
     private val _saved = MutableStateFlow(repository.savedSelections())
+    private var revision = repository.savedSelectionRevision
     val saved: StateFlow<List<SelectionMask>> = _saved.asStateFlow()
 
     /** Re-reads the slots after another document is opened in the same editor. */
     fun refresh() {
         _saved.value = repository.savedSelections()
+        revision = repository.savedSelectionRevision
+    }
+
+    /** Ordinary brush samples never need another canvas-sized copy of each slot. */
+    fun refreshIfChanged() {
+        if (revision != repository.savedSelectionRevision) refresh()
     }
 
     /** Keeps the repository's owned selection copy; false when absent or rejected by its budget. */
     fun save(): Boolean {
+        refreshIfChanged()
         val mask = repository.selection()?.takeIf { it.isActive() }
         if (mask == null) {
             onFailure("Make a selection first")
@@ -36,6 +44,7 @@ class SavedSelections(
     }
 
     fun load(index: Int) {
+        refreshIfChanged()
         val mask = _saved.value.getOrNull(index) ?: return
         val size = repository.getCanvasSize()
         if (mask.width != size.width || mask.height != size.height) return
@@ -45,11 +54,13 @@ class SavedSelections(
     }
 
     fun delete(index: Int) {
+        refreshIfChanged()
         if (index !in _saved.value.indices) return
         persist(_saved.value.filterIndexed { i, _ -> i != index })
     }
 
     fun clear() {
+        refreshIfChanged()
         if (_saved.value.isEmpty()) return
         persist(emptyList())
     }
@@ -58,6 +69,7 @@ class SavedSelections(
     private fun persist(masks: List<SelectionMask>): Boolean =
         try {
             repository.setSavedSelections(masks)
+            revision = repository.savedSelectionRevision
             _saved.value = masks
             true
         } catch (rejected: IllegalArgumentException) {
