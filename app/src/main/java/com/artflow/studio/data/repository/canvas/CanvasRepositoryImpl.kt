@@ -719,7 +719,7 @@ class CanvasRepositoryImpl
                 unresolvedRecoveryProjects.remove(projectId)
                 val composite =
                     withContext(Dispatchers.Default) {
-                        renderFrozen(snapshot.scene.frames[document.activeFrameIndex].layers, snapshot.render)
+                        renderFrozen(snapshot.scene.compositeLayers(document.activeFrameIndex), snapshot.render)
                     }
                 // Tagged with the document's profile so viewers show Display P3 artwork correctly.
                 val profile = snapshot.scene.colorProfile
@@ -3564,8 +3564,17 @@ class CanvasRepositoryImpl
             require(frames.size <= maxFrames) { "Export would exceed the $maxFrames frame limit; no frames were exported" }
             val required = snapshot.second.width.toLong() * snapshot.second.height * 4L * frames.size
             require(required <= Runtime.getRuntime().maxMemory() / 4) { "Animation is too large to export at this size on this device" }
-            return withContext(Dispatchers.Default) { frames.map { renderFrozen(it.layers, snapshot.second) } }
+            return withContext(Dispatchers.Default) {
+                frames.indices.map { index ->
+                    coroutineContext.ensureActive()
+                    renderFrozen(snapshot.first.compositeLayers(index), snapshot.second)
+                }
+            }
         }
+
+        /** Gallery images and batch composites use the same persistent frame roles as the editor. */
+        private fun Snapshot.compositeLayers(index: Int): List<LayerData> =
+            AnimationPlayback.compositeIndices(frames.map { it.id }, animation, index).flatMap { frames[it].layers }
 
         override suspend fun compositeFrame(
             index: Int,
