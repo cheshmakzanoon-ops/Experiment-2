@@ -127,6 +127,9 @@ class CanvasRepositoryImpl
         // --- Document state -----------------------------------------------------------------------
 
         private var currentProjectId: Long = 0
+        override var isRecoveryPlaceholder = false
+            private set
+
         private var canvasWidth = 1920
         private var canvasHeight = 1080
         private var canvasDpi = 72
@@ -190,8 +193,15 @@ class CanvasRepositoryImpl
         private var selectionRevisionCounter = 0L
         override val selectionRevision: Long get() = selectionRevisionCounter
 
-        /** Save & Load slots owned by this document; encoded into every save. */
-        private val savedSelectionSlots = mutableListOf<SelectionMask>()
+        override var savedSelectionRevision = 0L
+            private set
+
+        /** Replace-only, including the masks. History and background saves share their coverage arrays. */
+        private var savedSelectionSlots: List<SelectionMask> = emptyList()
+            set(value) {
+                if (field !== value) savedSelectionRevision++
+                field = value
+            }
 
         private data class PendingSelection(
             val session: CanvasRepository.SelectionEditSession,
@@ -306,6 +316,12 @@ class CanvasRepositoryImpl
             canvasHeight = height
             canvasDpi = dpi.coerceIn(CanvasOperations.MIN_DPI, CanvasOperations.MAX_DPI)
             colorProfile = ColorProfile.SRGB
+            sampled = null
+            physicalLightAngle = 45f
+            physicalLightElevation = 35f
+            physicalImpastoDepth = 0.5f
+            seamlessTileMode = SeamlessTileMode.NONE
+            previewDamage = null
             trackedMs.set(0L)
             backgroundColor = 0xFFFFFFFF.toInt()
             animationSettings = AnimationSettings()
@@ -329,7 +345,7 @@ class CanvasRepositoryImpl
             activeFrame = 0
             pendingSelection = null
             activeSelection = null
-            savedSelectionSlots.clear()
+            savedSelectionSlots = emptyList()
             activeStrokes.clear()
             cacheableStrokes.clear()
             synchronized(liveLock) { liveStrokes.clear() }
@@ -350,6 +366,7 @@ class CanvasRepositoryImpl
             // A freshly created canvas gets a synthetic id; callers that have a real project id
             // overwrite it via `loadOrCreate`.
             currentProjectId = System.currentTimeMillis()
+            isRecoveryPlaceholder = false
             return currentProjectId
         }
 
@@ -361,8 +378,17 @@ class CanvasRepositoryImpl
             return layer
         }
 
-        @Suppress("TooGenericExceptionCaught") // Any failure to open the primary must leave a healthy recovery reachable.
         override suspend fun loadOrCreate(
+            projectId: Long,
+            width: Int,
+            height: Int,
+            dpi: Int,
+        ): CanvasState? = saveMutex.withLock { loadOrCreateLocked(projectId, width, height, dpi) }
+
+        // A preceding editor can finish an admitted background write after its scope is cancelled.
+        // Read the primary and decide whether to protect recovery in the same critical section.
+        @Suppress("TooGenericExceptionCaught") // Any failure to open the primary must leave a healthy recovery reachable.
+        private suspend fun loadOrCreateLocked(
             projectId: Long,
             width: Int,
             height: Int,
@@ -371,7 +397,7 @@ class CanvasRepositoryImpl
             var primaryLoadFailed = false
             val loaded =
                 try {
-                    loadCanvas(projectId)
+                    loadCanvasLocked(projectId)
                 } catch (cancelled: kotlinx.coroutines.CancellationException) {
                     throw cancelled
                 } catch (primaryFailure: Exception) {
@@ -389,6 +415,8 @@ class CanvasRepositoryImpl
             createCanvas(width, height, dpi)
             return withState {
                 currentProjectId = projectId
+                // Copying or deleting the autosave cannot make a failed primary load successful.
+                isRecoveryPlaceholder = primaryLoadFailed
                 // A crash can leave the first autosave before any explicit document exists.
                 // The blank fallback must not authorize save/export to discard that only copy.
                 val recoveryAvailable =
@@ -402,7 +430,9 @@ class CanvasRepositoryImpl
             }
         }
 
-        override suspend fun loadCanvas(projectId: Long): CanvasState? =
+        override suspend fun loadCanvas(projectId: Long): CanvasState? = saveMutex.withLock { loadCanvasLocked(projectId) }
+
+        private suspend fun loadCanvasLocked(projectId: Long): CanvasState? =
             withState {
                 val document = storage.loadDocument(projectId) ?: return@withState null
                 applyDocument(projectId, document)
@@ -448,11 +478,12 @@ class CanvasRepositoryImpl
             requireCanvasMemory(document.width, document.height)
             val rasterCount =
                 frames.sumOf { frame ->
-                    frame.layers.sumOf { listOfNotNull(it.rasterFile, it.maskFile, it.physicalPaintFile).size }
+                    frame.layers.sumOf { listOfNotNull(it.rasterFile, it.maskFile).size }
                 }
             require(rasterBudget.allows(document.width, document.height, rasterCount)) {
                 "This artwork needs more memory than this device provides"
             }
+            val physical = PhysicalRasterAdmission(rasterBudget, document.width, document.height, rasterCount)
             rasterBudget.requireSavedSelectionsFit(document.width, document.height, document.savedSelections.size)
             // Decode the complete admitted selection set before publishing any live document state.
             // Invalid legacy slots are ignored as before; their declared count still reserves memory.
@@ -475,7 +506,7 @@ class CanvasRepositoryImpl
                                 frame.layers
                                     .sortedBy { it.index }
                                     .map { layer ->
-                                        toLayerData(projectId, layer).also { data ->
+                                        toLayerData(projectId, layer, physical).also { data ->
                                             listOfNotNull(data.raster, data.mask).forEach { buffer ->
                                                 require(
                                                     buffer.width == document.width && buffer.height == document.height,
@@ -492,10 +523,13 @@ class CanvasRepositoryImpl
             frameClipboard = null
             editRevision++
             currentProjectId = projectId
+            isRecoveryPlaceholder = false
             canvasWidth = document.width
             canvasHeight = document.height
             canvasDpi = document.dpi
             colorProfile = ColorProfile.from(document.colorProfile)
+            sampled = null
+            previewDamage = null
             trackedMs.set(document.trackedMs)
             backgroundColor = document.backgroundColor
             physicalLightAngle = document.physicalLightAngle
@@ -529,8 +563,7 @@ class CanvasRepositoryImpl
             activeSelection = null
             // Save & Load selections travel with the document; unreadable slots are dropped rather
             // than shown as slots that cannot be loaded.
-            savedSelectionSlots.clear()
-            savedSelectionSlots += decodedSelections
+            savedSelectionSlots = decodedSelections
             activeStrokes.clear()
             cacheableStrokes.clear()
             synchronized(liveLock) { liveStrokes.clear() }
@@ -552,6 +585,7 @@ class CanvasRepositoryImpl
         private suspend fun toLayerData(
             projectId: Long,
             layer: Layer,
+            physical: PhysicalRasterAdmission,
         ): LayerData {
             val data =
                 LayerData(
@@ -588,7 +622,7 @@ class CanvasRepositoryImpl
             data.raster = loadRaster(projectId, layer.rasterFile)
             data.text = layer.textContent
             data.mask = loadRaster(projectId, layer.maskFile)
-            data.physicalPlane = loadPhysicalPlane(projectId, layer.physicalPaintFile)
+            data.physicalPlane = loadPhysicalPlane(projectId, layer.physicalPaintFile, physical)
             data.rasterFile = layer.rasterFile
             data.maskFile = layer.maskFile
             data.physicalPaintFile = layer.physicalPaintFile
@@ -598,10 +632,11 @@ class CanvasRepositoryImpl
         private suspend fun loadPhysicalPlane(
             projectId: Long,
             path: String?,
+            physical: PhysicalRasterAdmission,
         ): PhysicalPaintPlane? {
             val bytes = storage.readRaster(projectId, path) ?: return null
             return withContext(Dispatchers.Default) {
-                PhysicalPaintPlane.decodeBinary(bytes)
+                physical.decode(bytes)
             }
         }
 
@@ -618,21 +653,27 @@ class CanvasRepositoryImpl
         private data class SaveSnapshot(
             val projectId: Long,
             val revision: Long,
-            val document: CanvasDocument,
-            val frames: List<FrameSnapshot>,
+            val scene: Snapshot,
+            val render: RenderSettings,
+            val nextLayerId: Long,
+            val trackedMs: Long,
+            val tileMode: SeamlessTileMode,
+            val savedAt: Long = System.currentTimeMillis(),
         )
 
         private suspend fun captureSave(projectId: Long): SaveSnapshot =
             withState {
                 check(projectId == currentProjectId && frameList.isNotEmpty()) { "The requested artwork is no longer open" }
-                val frozen = currentSnapshot()
-                SaveSnapshot(projectId, editRevision, canvasSnapshot(), frozen.frames)
+                check(!isRecoveryPlaceholder) { "The saved artwork could not be opened. Retry opening it before saving." }
+                // Never publish a primary or recovery manifest beyond this device's reopen budget.
+                rasterBudget.requireFits(canvasWidth, canvasHeight, rasterPlanes(allLayers()))
+                SaveSnapshot(projectId, editRevision, currentSnapshot(), renderSettings(), nextLayerId, trackedMs.get(), seamlessTileMode)
             }
 
         /** Writes all frames, including masks and physical paint planes, then builds metadata from the paths actually written. */
         private suspend fun persistRasters(snapshot: SaveSnapshot): CanvasDocument {
             val savedFrames =
-                snapshot.frames.map { frame ->
+                snapshot.scene.frames.map { frame ->
                     val layers =
                         frame.layers.mapIndexed { index, layer ->
                             val rasterFile =
@@ -665,7 +706,7 @@ class CanvasRepositoryImpl
                         }
                     AnimationFrame(frame.id, frame.name, layers, frame.durationMs, frame.isKeyframe)
                 }
-            return snapshot.document.copy(layers = savedFrames.first().layers, frames = savedFrames)
+            return withContext(Dispatchers.Default) { savedDocument(snapshot, savedFrames) }
         }
 
         override suspend fun saveCanvas(projectId: Long): String? = saveCanvasSnapshot(projectId)?.thumbnailPath
@@ -682,24 +723,26 @@ class CanvasRepositoryImpl
                 val document = persistRasters(snapshot)
                 // The manifest is the commit point. A cancelled or failed pre-commit write leaves the
                 // old manifest and all of its rasters intact. Never mark newer edits as saved.
-                storage.saveDocument(projectId, document)
-                storage.discardAutosave(projectId)
+                val commit = storage.commitDocument(projectId, document)
+                storage.discardAutosave(projectId, through = commit.generation)
                 unresolvedRecoveryProjects.remove(projectId)
                 val composite =
                     withContext(Dispatchers.Default) {
-                        renderFrozen(snapshot.frames[snapshot.document.activeFrameIndex].layers, snapshot.document)
+                        renderFrozen(snapshot.scene.compositeLayers(document.activeFrameIndex), snapshot.render)
                     }
                 // Tagged with the document's profile so viewers show Display P3 artwork correctly.
-                val profile = ColorProfile.from(snapshot.document.colorProfile)
+                val profile = snapshot.scene.colorProfile
                 val flattened = withContext(Dispatchers.Default) { BitmapPixelBridge.toPngBytes(composite, profile = profile) }
-                storage.saveFlattened(projectId, flattened)
                 val thumbnail =
                     withContext(Dispatchers.Default) { BitmapPixelBridge.toPngBytes(scaleDown(composite, 512), profile = profile) }
-                val path = storage.saveThumbnail(projectId, thumbnail)
+                val path = storage.publishPreviews(commit, flattened, thumbnail)
                 withState {
                     if (currentProjectId == projectId) {
                         val savedLayers = document.frames.flatMap { it.layers }.associateBy { it.id }
-                        val frozenLayers = snapshot.frames.flatMap { it.layers }.associateBy { it.id }
+                        val frozenLayers =
+                            snapshot.scene.frames
+                                .flatMap { it.layers }
+                                .associateBy { it.id }
                         allLayers().forEach { live ->
                             val saved = savedLayers[live.id]
                             val frozen = frozenLayers[live.id]
@@ -743,6 +786,24 @@ class CanvasRepositoryImpl
             saveMutex.withLock {
                 storage.discardAutosave(projectId)
                 unresolvedRecoveryProjects.remove(projectId)
+                pruneCommittedRasters(projectId)
+            }
+
+        override suspend fun finishRecoveryCopy(
+            projectId: Long,
+            copyId: Long,
+        ) = saveMutex.withLock {
+            check(currentProjectId == projectId && projectId in unresolvedRecoveryProjects) { "Recovery is no longer pending" }
+            storage.retireCopiedAutosave(projectId, copyId)
+            unresolvedRecoveryProjects.remove(projectId)
+            pruneCommittedRasters(projectId)
+        }
+
+        override suspend fun discardSessionAutosave(projectId: Long) =
+            saveMutex.withLock {
+                check(currentProjectId == projectId) { "The artwork is no longer open" }
+                if (projectId in unresolvedRecoveryProjects) return@withLock
+                storage.discardAutosave(projectId)
                 pruneCommittedRasters(projectId)
             }
 
@@ -883,7 +944,12 @@ class CanvasRepositoryImpl
             cacheableStrokes.remove(strokeId)
             val prepared = strokeCopies.remove(strokeId)
             try {
+                editRejectionReason = null
                 commitStroke(strokeId, prepared)
+            } catch (_: PhysicalPaintPlane.TileLimitException) {
+                // Only the provisional colour and physical copies have been painted.
+                editRejectionReason = CanvasRasterBudget.EDIT_LIMIT_MESSAGE
+                emitAsync(CanvasInvalidationEvent.Full)
             } finally {
                 // A copy the commit used has already finished, so cancelling it changes nothing.
                 prepared?.job?.cancel()
@@ -933,12 +999,7 @@ class CanvasRepositoryImpl
             val area =
                 IntBounds(max(0, reach.left), max(0, reach.top), min(canvasWidth - 1, reach.right), min(canvasHeight - 1, reach.bottom))
             val isPhysicalStroke = !destination.isMask && !isEraser && brushParams.physicalMode != PhysicalPaintMode.NONE
-            val targetPhysicalPlane =
-                if (isPhysicalStroke) {
-                    layer.physicalPlane?.copy() ?: PhysicalPaintPlane(canvasWidth, canvasHeight)
-                } else {
-                    null
-                }
+            val targetPhysicalPlane = if (isPhysicalStroke) physicalEditTarget(layer) else null
             // A live stroke already holds its dabs: the commit lays them down instead of redrawing.
             val lives = synchronized(liveLock) { liveStrokes.remove(strokeId) }
             val live =
@@ -1505,6 +1566,7 @@ class CanvasRepositoryImpl
                 val height = canvasHeight
                 val targets = members.map { checkNotNull(layerById(it.id)) }
                 requireRasterTargets(targets)
+                val physical = physicalReplacementBudget(targets)
                 markRastersShared()
                 val frozen = targets.map { it.snapshotCopy() }
                 // Prepare every layer and mask before changing live artwork or history.
@@ -1521,7 +1583,7 @@ class CanvasRepositoryImpl
                                 sourcePlane?.let {
                                     val moved =
                                         LayerTransform.apply(it.toPackedPixels(), parameters, checkActive = { ensureActive() })
-                                    PhysicalPaintPlane.fromPackedPixels(moved).takeIf { next -> !next.isEmpty() }
+                                    physical.unpack(moved).takeIf { next -> !next.isEmpty() }
                                 }
                             val samePixels = sourceLayer.strokes.isEmpty() && source.pixels.contentEquals(pixels.pixels)
                             val sameMask = if (sourceMask == null) mask == null else sourceMask.pixels.contentEquals(mask?.pixels)
@@ -1614,10 +1676,10 @@ class CanvasRepositoryImpl
                     }
             if (!removalOnly) rasterBudget.requireSavedSelectionEncodingFits(canvasWidth, canvasHeight, usable.size)
             val owned = usable.map { it.copy() }
-            savedSelectionSlots.clear()
-            savedSelectionSlots += owned
-            // Saving, loading or deleting a slot changes the document, so it must be written.
+            pushUndo()
+            savedSelectionSlots = owned
             dirty = true
+            emitAsync(CanvasInvalidationEvent.Full)
         }
 
         override fun beginSelectionEdit(): CanvasRepository.SelectionEditSession {
@@ -1904,7 +1966,7 @@ class CanvasRepositoryImpl
             requireRasterCapacity(1 - removedPlanes)
             val revision = editRevision
             val project = currentProjectId
-            val document = canvasSnapshot()
+            val document = renderSettings()
             val frozen = live.map { it.snapshotCopy() }
             markRastersShared()
             val candidate =
@@ -1946,7 +2008,7 @@ class CanvasRepositoryImpl
         private fun mergePreservesAppearance(
             original: List<LayerData>,
             candidate: List<LayerData>,
-            document: CanvasDocument,
+            document: RenderSettings,
         ): Boolean =
             (original.map { it.materialChannel } + candidate.map { it.materialChannel }).distinct().all { channel ->
                 listOf(true, false).all { transparent ->
@@ -2833,6 +2895,8 @@ class CanvasRepositoryImpl
         ): Boolean {
             if (activeStrokes.isNotEmpty() || pendingEdits.isNotEmpty()) return false
             requireCanvasMemory(width, height)
+            rasterBudget.requireSavedSelectionsFit(width, height, savedSelectionSlots.size)
+            rasterBudget.requireSavedSelectionEncodingFits(width, height, savedSelectionSlots.size)
             val liveFrames = frameList
             val revision = editRevision
             val project = currentProjectId
@@ -2841,15 +2905,20 @@ class CanvasRepositoryImpl
                 snapshot.frames.sumOf { frame ->
                     frame.layers.sumOf { layer ->
                         (if (layer.raster != null || layer.strokes.isNotEmpty() || layer.text != null) 1L else 0L) +
-                            (if (layer.mask != null) 1L else 0L) +
-                            (if (layer.physicalPlane?.isEmpty() == false) 1L else 0L)
+                            (if (layer.mask != null) 1L else 0L)
                     }
                 }
             rasterBudget.requireFits(width, height, planes.toInt())
-            val required = width.toLong() * height * 4L * (planes + 6L)
-            require(
-                required <= Runtime.getRuntime().maxMemory() * 3 / 5,
-            ) { "This transformation needs more memory than this device provides" }
+            val physical = PhysicalRasterAdmission(rasterBudget, width, height, planes.toInt(), reserveTransformWorkspace = true)
+            // Selections store coverage in alpha. New margins are unselected, unlike layer masks.
+            val movedSelections =
+                withContext(Dispatchers.Default) {
+                    snapshot.savedSelections.map { mask ->
+                        coroutineContext.ensureActive()
+                        val moved = transform(mask.toMaskBitmap(), false)
+                        SelectionMask.fromAlphaOf(moved) { coroutineContext.ensureActive() }
+                    }
+                }
             val transformed =
                 withContext(Dispatchers.Default) {
                     snapshot.frames
@@ -2873,7 +2942,7 @@ class CanvasRepositoryImpl
                                             result.physicalPlane =
                                                 layer.physicalPlane?.takeIf { !it.isEmpty() }?.let { plane ->
                                                     val moved = transform(plane.toPackedPixels(), false)
-                                                    PhysicalPaintPlane.fromPackedPixels(moved).takeIf { next -> !next.isEmpty() }
+                                                    physical.unpack(moved).takeIf { next -> !next.isEmpty() }
                                                 }
                                             result.physicalPaintFile = null
                                             result.physicalPlaneOwned = true
@@ -2883,10 +2952,11 @@ class CanvasRepositoryImpl
                         }.toMutableList()
                 }
             val documentChanged = currentProjectId != project || frameList !== liveFrames || editRevision != revision
-            if (documentChanged || activeFrame != snapshot.activeFrame) return false
+            if (documentChanged || activeFrame != snapshot.activeFrame || activeSelection !== snapshot.selection) return false
             if (activeStrokes.isNotEmpty() || pendingEdits.isNotEmpty()) return false
             pushUndo()
             frameList = transformed
+            savedSelectionSlots = movedSelections
             canvasWidth = width
             canvasHeight = height
             pendingSelection = null
@@ -2900,27 +2970,38 @@ class CanvasRepositoryImpl
 
         override suspend fun trimTransparent(): Boolean =
             withState {
-                val document = canvasSnapshot()
-                // Cropping transforms every frame and every texture plane, so the kept bounds must be the union
-                // of every frame's content. Using only the active frame would cut away paint elsewhere in the
-                // animation. A material artwork must also retain coverage in every channel, including
-                // zero-valued opaque scalar texels.
-                val stacks = frameList.map { it.layers }
-                var content: IntBounds? = null
-                for (layers in stacks) {
-                    for (channel in layers.map { it.materialChannel }.distinct()) {
-                        val bounds =
-                            renderFrozen(
-                                layers,
-                                document,
-                                transparentBackground = true,
-                                materialChannel = channel,
-                            ).contentBounds() ?: continue
-                        content = content?.union(bounds) ?: bounds
-                    }
-                }
-                cropCanvas(content ?: return@withState false)
+                if (activeStrokes.isNotEmpty() || pendingEdits.isNotEmpty()) return@withState false
+                val revision = editRevision
+                val liveFrames = frameList
+                val snapshot = currentSnapshot()
+                val settings = renderSettings()
+                val content = withContext(Dispatchers.Default) { contentBounds(snapshot.frames, settings) } ?: return@withState false
+                if (frameList !== liveFrames || editRevision != revision) return@withState false
+                if (activeFrame != snapshot.activeFrame || activeSelection !== snapshot.selection) return@withState false
+                cropCanvas(content)
             }
+
+        /** Keep every frame and material channel, including opaque zero-valued scalar texels. */
+        private suspend fun contentBounds(
+            frames: List<FrameSnapshot>,
+            settings: RenderSettings,
+        ): IntBounds? {
+            var content: IntBounds? = null
+            for (frame in frames) {
+                for (channel in frame.layers.map { it.materialChannel }.distinct()) {
+                    coroutineContext.ensureActive()
+                    val bounds =
+                        renderFrozen(
+                            frame.layers,
+                            settings,
+                            transparentBackground = true,
+                            materialChannel = channel,
+                        ).contentBounds() ?: continue
+                    content = content?.union(bounds) ?: bounds
+                }
+            }
+            return content
+        }
 
         override suspend fun setCanvasDpi(dpi: Int): Boolean =
             withState {
@@ -3485,13 +3566,22 @@ class CanvasRepositoryImpl
             }
 
         override suspend fun compositeAllFrames(maxFrames: Int): List<PixelBuffer> {
-            val snapshot = withState { currentSnapshot() to canvasSnapshot() }
+            val snapshot = withState { currentSnapshot() to renderSettings() }
             val frames = snapshot.first.frames
             require(frames.size <= maxFrames) { "Export would exceed the $maxFrames frame limit; no frames were exported" }
             val required = snapshot.second.width.toLong() * snapshot.second.height * 4L * frames.size
             require(required <= Runtime.getRuntime().maxMemory() / 4) { "Animation is too large to export at this size on this device" }
-            return withContext(Dispatchers.Default) { frames.map { renderFrozen(it.layers, snapshot.second) } }
+            return withContext(Dispatchers.Default) {
+                frames.indices.map { index ->
+                    coroutineContext.ensureActive()
+                    renderFrozen(snapshot.first.compositeLayers(index), snapshot.second)
+                }
+            }
         }
+
+        /** Gallery images and batch composites use the same persistent frame roles as the editor. */
+        private fun Snapshot.compositeLayers(index: Int): List<LayerData> =
+            AnimationPlayback.compositeIndices(frames.map { it.id }, animation, index).flatMap { frames[it].layers }
 
         override suspend fun compositeFrame(
             index: Int,
@@ -3502,7 +3592,7 @@ class CanvasRepositoryImpl
                     val frame = frameList.getOrNull(index) ?: return@withState null
                     markRastersShared()
                     withPinnedFrames(index, frame.layers, frameList.map { it.layers }, frameList.map { it.id }, animationSettings)
-                        .map { it.snapshotCopy() } to canvasSnapshot()
+                        .map { it.snapshotCopy() } to renderSettings()
                 } ?: return null
             return withContext(Dispatchers.Default) {
                 renderFrozen(snapshot.first, snapshot.second, transparentBackground = transparentBackground)
@@ -3515,7 +3605,7 @@ class CanvasRepositoryImpl
                     val frame = frameList.getOrNull(index) ?: return@withState null
                     if (frame.id in animationSettings.hiddenFrameIds) return@withState null
                     markRastersShared()
-                    frame.layers.map { it.snapshotCopy() } to canvasSnapshot()
+                    frame.layers.map { it.snapshotCopy() } to renderSettings()
                 } ?: return null
             return withContext(Dispatchers.Default) {
                 renderFrozen(snapshot.first, snapshot.second, transparentBackground = true)
@@ -3554,17 +3644,17 @@ class CanvasRepositoryImpl
             return withContext(Dispatchers.Default) { renderFrozen(snapshot.first, snapshot.second, includeHidden, applyAdjustments) }
         }
 
-        private fun captureComposite(includePrivate: Boolean): Pair<List<LayerData>, CanvasDocument> {
+        private fun captureComposite(includePrivate: Boolean): Pair<List<LayerData>, RenderSettings> {
             markRastersShared()
             return withPinnedFrames(activeFrame, currentLayers(), frameList.map { it.layers }, frameList.map { it.id }, animationSettings)
                 .filter { includePrivate || !it.isPrivate }
-                .map { it.snapshotCopy() } to canvasSnapshot()
+                .map { it.snapshotCopy() } to renderSettings()
         }
 
         /** [region] limits rendering to part of the canvas; its layers then hold cropped pixels. */
         private data class PreviewSnapshot(
             val layers: List<LayerData>,
-            val document: CanvasDocument,
+            val document: RenderSettings,
             val strokes: List<Stroke>,
             val destinations: Map<Long, StrokeDestination>,
             val selection: SelectionMask?,
@@ -3630,8 +3720,16 @@ class CanvasRepositoryImpl
             }
 
             fun id(value: Any?) = System.identityHashCode(value)
-            return listOf(layerId, canvasWidth, canvasHeight, id(layers)) +
-                layers.take(index).map { listOf(id(it), id(it.raster), id(it.mask), it.strokes.size) }
+            return listOf(
+                layerId,
+                canvasWidth,
+                canvasHeight,
+                id(layers),
+                physicalLightAngle,
+                physicalLightElevation,
+                physicalImpastoDepth,
+            ) +
+                layers.take(index).map { listOf(id(it), id(it.raster), id(it.mask), id(it.physicalPlane), it.strokes.size) }
         }
 
         private fun takePreviewSnapshot(provisional: Boolean = true): PreviewSnapshot {
@@ -3661,7 +3759,7 @@ class CanvasRepositoryImpl
                 }
             return PreviewSnapshot(
                 layers,
-                canvasSnapshot(),
+                renderSettings(),
                 if (provisional) activeStrokes.keys.mapNotNull { activeStroke(it) } else emptyList(),
                 strokeDestinations.toMap(),
                 activeSelection?.copy(),
@@ -3763,47 +3861,83 @@ class CanvasRepositoryImpl
 
         override suspend fun compositePreviewFrame(): CanvasRepository.PreviewFrame? =
             previewMutex.withLock {
-                val request =
-                    withState {
-                        val damage = previewDamage
-                        previewDamage = PreviewCache.Damage.NONE
-                        val snapshot = takePreviewSnapshot()
-                        PreviewRequest(snapshot, previewKey(snapshot), damage, belowKey(damage?.layers?.singleOrNull()))
-                    }
-                val snapshot = request.snapshot
-                val key = request.key
-                val damage = request.damage
-                withContext(Dispatchers.Default) {
-                    val drawn =
-                        snapshot.strokes.flatMap { stroke ->
-                            val layer = snapshot.layers.firstOrNull { it.id == stroke.layerId }
-                            val symmetry = symmetryFor(layer, snapshot.symmetry)
-                            SymmetryEngine.mirrorStroke(stroke, snapshot.document.width, snapshot.document.height, symmetry)
-                        }
-                    // A local preview where at most the painted layer changed: the layers below it come from the cache.
-                    val split = request.below?.first()
-                    val keepBelow = key != null && damage != null && damage.layers.all { it == split }
-                    try {
-                        previewCache.frame(key, damage, drawn, snapshot.document.width, snapshot.document.height) { region ->
-                            val below = request.below
-                            if (region != null && below != null && keepBelow) {
-                                renderOverBelow(snapshot, region, below)
-                            } else {
-                                belowCache.reset()
-                                renderPreview(if (region == null) snapshot else cropPreview(snapshot, region))
-                            }
-                        }
-                    } catch (_: FullWetPreviewRequired) {
-                        // A cancelled or sealed stroke may lose live ownership while rendering.
-                        // The cropped attempt has only touched private copies; restart the original
-                        // snapshot with full pickup history and replace the whole cached frame.
+                var delivered = false
+                try {
+                    nextPreviewFrame().also { delivered = true }
+                } finally {
+                    // Cancellation can also land while switching dispatchers after damage was consumed.
+                    if (!delivered) {
+                        previewCache.invalidate()
                         belowCache.reset()
-                        previewCache.frame(null, null, drawn, snapshot.document.width, snapshot.document.height) {
-                            renderPreview(snapshot)
-                        }
                     }
                 }
             }
+
+        private suspend fun nextPreviewFrame(): CanvasRepository.PreviewFrame {
+            val request =
+                withState {
+                    val damage = previewDamage
+                    previewDamage = PreviewCache.Damage.NONE
+                    val snapshot = takePreviewSnapshot()
+                    PreviewRequest(snapshot, previewKey(snapshot), damage, belowKey(damage?.layers?.singleOrNull()))
+                }
+            val snapshot = request.snapshot
+            val key = request.key
+            val damage = request.damage
+            return withContext(Dispatchers.Default) {
+                val drawn =
+                    snapshot.strokes.flatMap { stroke ->
+                        val layer = snapshot.layers.firstOrNull { it.id == stroke.layerId }
+                        val symmetry = symmetryFor(layer, snapshot.symmetry)
+                        SymmetryEngine.mirrorStroke(stroke, snapshot.document.width, snapshot.document.height, symmetry)
+                    }
+                // A local preview where at most the painted layer changed: the layers below it come from the cache.
+                val split = request.below?.first()
+                val keepBelow = key != null && damage != null && damage.layers.all { it == split }
+                try {
+                    previewCache.frame(key, damage, drawn, snapshot.document.width, snapshot.document.height) { region ->
+                        val below = request.below
+                        if (region == null) {
+                            belowCache.reset()
+                            renderPreview(snapshot)
+                        } else {
+                            renderWithLightBorder(snapshot, region) { area ->
+                                if (below != null && keepBelow) {
+                                    renderOverBelow(snapshot, area, below)
+                                } else {
+                                    belowCache.reset()
+                                    renderPreview(cropPreview(snapshot, area))
+                                }
+                            }
+                        }
+                    }
+                } catch (_: FullWetPreviewRequired) {
+                    // A cancelled or sealed stroke may lose live ownership while rendering.
+                    // The cropped attempt has only touched private copies; restart the original
+                    // snapshot with full pickup history and replace the whole cached frame.
+                    belowCache.reset()
+                    previewCache.frame(null, null, drawn, snapshot.document.width, snapshot.document.height) {
+                        renderPreview(snapshot)
+                    }
+                }
+            }
+        }
+
+        /** Raking light samples adjacent heights. A crop edge is only a true edge at the document boundary. */
+        private inline fun renderWithLightBorder(
+            snapshot: PreviewSnapshot,
+            region: IntBounds,
+            render: (IntBounds) -> PixelBuffer,
+        ): PixelBuffer {
+            val document = snapshot.document
+            if (document.physicalImpastoDepth <= 0f || snapshot.layers.none { it.physicalPlane != null }) return render(region)
+            val area = region.inflated(1).clamped(document.width, document.height)
+            val pixels = render(area)
+            if (area == region) return pixels
+            return pixels.crop(
+                IntBounds(region.left - area.left, region.top - area.top, region.right - area.left, region.bottom - area.top),
+            )
+        }
 
         private suspend fun renderPreview(
             snapshot: PreviewSnapshot,
@@ -3846,15 +3980,19 @@ class CanvasRepositoryImpl
                 return renderPreview(cropPreview(snapshot, region))
             }
             val document = snapshot.document
+            val lower = snapshot.copy(layers = snapshot.layers.subList(0, split), strokes = emptyList(), selection = null)
+            val context = coroutineContext
             val target =
-                belowCache.read(below, document.width, document.height, region) { area ->
-                    val lower = cropPreview(snapshot.copy(layers = snapshot.layers.subList(0, split), strokes = emptyList()), area)
-                    renderFrozen(
-                        lower.layers,
-                        document.copy(width = area.width, height = area.height),
-                        transparentBackground = true,
-                        origin = area,
-                    )
+                belowCache.read(below, document.width, document.height, region) { tile ->
+                    context.ensureActive()
+                    renderWithLightBorder(lower, tile) { area ->
+                        renderFrozen(
+                            cropPreview(lower, area).layers,
+                            document.copy(width = area.width, height = area.height),
+                            transparentBackground = true,
+                            origin = area,
+                        )
+                    }
                 }
             val upper = cropPreview(snapshot.copy(layers = snapshot.layers.subList(split, snapshot.layers.size)), region)
             val strokesByLayer = upper.strokes.groupBy { it.layerId }
@@ -3877,9 +4015,9 @@ class CanvasRepositoryImpl
                         )
                     },
                     Compositor.Options(
-                        physicalLightAngle = physicalLightAngle,
-                        physicalLightElevation = physicalLightElevation,
-                        physicalImpastoDepth = physicalImpastoDepth,
+                        physicalLightAngle = document.physicalLightAngle,
+                        physicalLightElevation = document.physicalLightElevation,
+                        physicalImpastoDepth = document.physicalImpastoDepth,
                     ),
                 )
             } finally {
@@ -4066,15 +4204,17 @@ class CanvasRepositoryImpl
             preserveLayerMasks: Boolean,
             animationPlayback: Boolean,
             includeMaterials: Boolean,
+            animationLoopOverride: Boolean?,
         ): CanvasExportSnapshot {
             require(!animationPlayback || allFrames) { "Animation playback requires an all-frame snapshot" }
-            val frozen = withState { Triple(currentSnapshot(), canvasSnapshot(), activeSelection?.copy()) }
+            val frozen = withState { Triple(currentSnapshot(), renderSettings(), activeSelection?.copy()) }
             val snapshot = frozen.first
             val frameLayers = snapshot.frames.map { it.layers }
             val frameIds = snapshot.frames.map { it.id }
+            val playback = animationLoopOverride?.let { snapshot.animation.copy(loop = it) } ?: snapshot.animation
             val requested =
                 when {
-                    animationPlayback -> AnimationPlayback.cycleIndices(frameIds, snapshot.animation)
+                    animationPlayback -> AnimationPlayback.cycleIndices(frameIds, playback)
                     allFrames -> snapshot.frames.indices.toList()
                     else -> listOf(snapshot.activeFrame)
                 }
@@ -4150,6 +4290,7 @@ class CanvasRepositoryImpl
                     CanvasExportSnapshot(
                         frames =
                             frames.mapIndexed { position, frame ->
+                                coroutineContext.ensureActive()
                                 val index = sourceIndices[position]
                                 val shown =
                                     withPinnedFrames(
@@ -4228,7 +4369,7 @@ class CanvasRepositoryImpl
 
         private fun renderFrozen(
             layers: List<LayerData>,
-            document: CanvasDocument,
+            document: RenderSettings,
             includeHidden: Boolean = false,
             applyAdjustments: Boolean = true,
             transparentBackground: Boolean = false,
@@ -4292,13 +4433,23 @@ class CanvasRepositoryImpl
         // Undo / redo
         // -----------------------------------------------------------------------------------------
 
-        override fun undo(): Boolean {
+        override fun undo(): Boolean = undo(requireRedo = false)
+
+        override fun undoForShapeEdit(): Boolean = undo(requireRedo = true)
+
+        private fun undo(requireRedo: Boolean): Boolean {
+            // An undo request always ends the current slider gesture, even with empty history.
             layerParameterGesture = null
             opacityRun = null
-            val snapshot = undoStack.removeLastOrNull() ?: return false
+            if (undoStack.isEmpty()) return false
+            val current = currentSnapshot()
+            // Trimming prefers the newest redo, but a single state larger than the whole
+            // allowance would be discarded too. A cancelled shape edit would then lose its stroke.
+            if (requireRedo && historyBufferBytes(sequenceOf(current)) > rasterBudget.historyBytes) return false
+            val snapshot = undoStack.removeLast()
             historyMark++
             historyPosition--
-            redoStack.addLast(currentSnapshot())
+            redoStack.addLast(current)
             restore(snapshot)
             trimHistory(redoStack)
             dirty = true
@@ -4352,20 +4503,19 @@ class CanvasRepositoryImpl
             }
         }
 
-        private fun historyBufferBytes(): Long {
+        private fun historyBufferBytes(snapshots: Sequence<Snapshot> = sequenceOf(undoStack, redoStack).flatten()): Long {
             val accounting = CanvasBufferAccounting()
-            sequenceOf(undoStack, redoStack)
-                .flatten()
-                .forEach { snapshot ->
-                    accounting.includeSelection(snapshot.selection)
-                    snapshot.frames.forEach { frame ->
-                        frame.layers.forEach { layer ->
-                            accounting.includeRaster(layer.raster)
-                            accounting.includeRaster(layer.mask)
-                            accounting.includePhysical(layer.physicalPlane)
-                        }
+            snapshots.forEach { snapshot ->
+                accounting.includeSelection(snapshot.selection)
+                snapshot.savedSelections.forEach(accounting::includeSelection)
+                snapshot.frames.forEach { frame ->
+                    frame.layers.forEach { layer ->
+                        accounting.includeRaster(layer.raster)
+                        accounting.includeRaster(layer.mask)
+                        accounting.includePhysical(layer.physicalPlane)
                     }
                 }
+            }
             return accounting.bytes
         }
 
@@ -4390,6 +4540,7 @@ class CanvasRepositoryImpl
             val colorProfile: ColorProfile = ColorProfile.SRGB,
             /** Shared, not copied: the selection is replaced on change and never edited in place. */
             val selection: SelectionMask? = null,
+            val savedSelections: List<SelectionMask>,
         )
 
         /**
@@ -4427,6 +4578,7 @@ class CanvasRepositoryImpl
                 animation = animationSettings,
                 colorProfile = colorProfile,
                 selection = activeSelection,
+                savedSelections = savedSelectionSlots,
             ).also { markRastersShared() }
 
         private fun restore(snapshot: Snapshot) {
@@ -4456,6 +4608,7 @@ class CanvasRepositoryImpl
             pendingSelection = null
             // Selection snapshots are immutable internally; public read/write boundaries copy.
             activeSelection = snapshot.selection
+            savedSelectionSlots = snapshot.savedSelections
             activeStrokes.clear()
             cacheableStrokes.clear()
             synchronized(liveLock) { liveStrokes.clear() }
@@ -4503,6 +4656,16 @@ class CanvasRepositoryImpl
          */
         private fun physicalPlaneEquivalents(layer: LayerData): Int = physicalPlaneEquivalents(layer.physicalPlane)
 
+        // Replaced wet paint is credited exactly once. Other layers and frames, pending first
+        // strokes, and each output colour raster must still fit when the document is reopened.
+        private fun physicalReplacementBudget(targets: List<LayerData>): PhysicalRasterAdmission {
+            val retained = retainedRasterPlanes() + newRasterPlanes(targets) - targets.sumOf { physicalPlaneEquivalents(it) }
+            return PhysicalRasterAdmission(rasterBudget, canvasWidth, canvasHeight, retained)
+        }
+
+        private fun physicalEditTarget(layer: LayerData): PhysicalPaintPlane =
+            physicalReplacementBudget(listOf(layer)).editTarget(layer.physicalPlane)
+
         private fun physicalPlaneEquivalents(plane: PhysicalPaintPlane?): Int {
             val bytes = plane?.estimatedBytes() ?: return 0
             val colourPlane = canvasWidth.toLong() * canvasHeight * Int.SIZE_BYTES
@@ -4548,8 +4711,7 @@ class CanvasRepositoryImpl
             width: Int,
             height: Int,
         ) {
-            val workingBytes = width.toLong() * height * 4L * 6L
-            require(workingBytes <= rasterBudget.heapBytes * 3 / 5) {
+            require(rasterBudget.allowsCanvas(width, height)) {
                 "This canvas is too large for this device; choose smaller dimensions"
             }
         }
@@ -4623,25 +4785,46 @@ class CanvasRepositoryImpl
             )
         }
 
-        private fun canvasSnapshot(): CanvasDocument =
+        /** Rendering a preview never builds the timeline or compresses saved selection masks. */
+        private data class RenderSettings(
+            val width: Int,
+            val height: Int,
+            val backgroundColor: Int,
+            val physicalLightAngle: Float,
+            val physicalLightElevation: Float,
+            val physicalImpastoDepth: Float,
+        )
+
+        private fun renderSettings(): RenderSettings =
+            RenderSettings(canvasWidth, canvasHeight, backgroundColor, physicalLightAngle, physicalLightElevation, physicalImpastoDepth)
+
+        private suspend fun savedDocument(
+            snapshot: SaveSnapshot,
+            frames: List<AnimationFrame>,
+        ): CanvasDocument =
             CanvasDocument(
-                width = canvasWidth,
-                height = canvasHeight,
-                dpi = canvasDpi,
-                colorProfile = colorProfile.name,
-                trackedMs = trackedMs.get(),
-                backgroundColor = backgroundColor,
-                activeLayerId = activeLayerId(),
-                nextLayerId = nextLayerId,
-                layers = currentLayers().mapIndexed { index, data -> data.toDomain(index) },
-                frames = frames(),
-                activeFrameIndex = activeFrame,
-                animation = animationSettings,
-                savedSelections = savedSelectionSlots.map(SelectionMaskCodec::encode),
-                physicalLightAngle = physicalLightAngle,
-                physicalLightElevation = physicalLightElevation,
-                physicalImpastoDepth = physicalImpastoDepth,
-                tileMode = seamlessTileMode,
+                width = snapshot.scene.width,
+                height = snapshot.scene.height,
+                dpi = snapshot.scene.dpi,
+                colorProfile = snapshot.scene.colorProfile.name,
+                trackedMs = snapshot.trackedMs,
+                backgroundColor = snapshot.scene.backgroundColor,
+                activeLayerId = snapshot.scene.activeLayerId,
+                nextLayerId = snapshot.nextLayerId,
+                layers = frames.first().layers,
+                frames = frames,
+                activeFrameIndex = snapshot.scene.activeFrame,
+                animation = snapshot.scene.animation,
+                savedSelections =
+                    snapshot.scene.savedSelections.map {
+                        coroutineContext.ensureActive()
+                        SelectionMaskCodec.encode(it)
+                    },
+                savedAt = snapshot.savedAt,
+                physicalLightAngle = snapshot.render.physicalLightAngle,
+                physicalLightElevation = snapshot.render.physicalLightElevation,
+                physicalImpastoDepth = snapshot.render.physicalImpastoDepth,
+                tileMode = snapshot.tileMode,
             )
 
         override fun seamlessTileMode(): SeamlessTileMode = seamlessTileMode
@@ -4780,9 +4963,9 @@ class CanvasRepositoryImpl
                 val layer = currentLayers().firstOrNull { it.id == layerId } ?: return@withState false
                 if (!layer.canPaint()) return@withState false
                 val raster = layer.raster ?: return@withState false
-                pushUndo()
-                val nextPlane = layer.physicalPlane?.copy() ?: PhysicalPaintPlane(canvasWidth, canvasHeight)
+                val nextPlane = physicalEditTarget(layer)
                 nextPlane.rewetPaintedPixels(raster, amount)
+                pushUndo()
                 layer.physicalPlane = nextPlane
                 layer.physicalPaintFile = null
                 layer.physicalPlaneOwned = true

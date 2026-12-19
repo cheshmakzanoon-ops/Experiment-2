@@ -20,6 +20,16 @@ internal class CanvasRasterBudget(
     val historyBytes: Long = minOf(MAX_HISTORY_BYTES, heapBytes / 4)
 
     /**
+     * A blank canvas needs room for six working ARGB planes within three fifths of the heap.
+     * This is 40 heap bytes per pixel. Divide first so even untrusted dimensions cannot overflow.
+     * The gallery checks this before reserving an ID and the editor checks it before allocation.
+     */
+    fun allowsCanvas(
+        width: Int,
+        height: Int,
+    ): Boolean = width > 0 && height > 0 && width.toLong() * height <= heapBytes / 40L
+
+    /**
      * Saved selection slots retain separate repository and UI copies. Reserve their combined cost
      * independently of raster planes and history; temporary replacement/codec buffers use the
      * remaining heap. Check this before copying slots and before decoding a reopened document.

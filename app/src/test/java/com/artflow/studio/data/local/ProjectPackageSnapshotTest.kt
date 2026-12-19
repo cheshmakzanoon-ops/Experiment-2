@@ -35,6 +35,63 @@ class ProjectPackageSnapshotTest {
     }
 
     @Test
+    fun aCommittedManifestCannotShareAnOlderRenderEvenIfRenderingIsInterrupted() =
+        runBlocking {
+            val first = storage.commitDocument(PROJECT, document(null))
+            storage.publishPreviews(first, byteArrayOf(1), byteArrayOf(2))
+            storage.saveAutosave(PROJECT, document(null).copy(width = 100))
+            assertArrayEquals(byteArrayOf(1), storage.loadFlattenedBytes(PROJECT))
+            assertTrue(storage.thumbnailFile(PROJECT).isFile)
+
+            storage.withPackageSnapshot(PROJECT) { old ->
+                val next = storage.commitDocument(PROJECT, document(null).copy(width = 128))
+                assertFalse(storage.flattenedFile(PROJECT).exists())
+                assertFalse(storage.thumbnailFile(PROJECT).exists())
+                storage.withPackageSnapshot(PROJECT) { snapshot ->
+                    assertEquals(128, snapshot.document.width)
+                    assertFalse(
+                        snapshot.sources.any { it.path == ProjectStorage.FLATTENED_NAME || it.path == ProjectStorage.THUMBNAIL_NAME },
+                    )
+                }
+                storage.copyProject(PROJECT, 8)
+                assertFalse(storage.flattenedFile(8).exists())
+                assertFalse(storage.thumbnailFile(8).exists())
+                // A delayed completion from the former save may no longer replace the new result.
+                storage.publishPreviews(next, byteArrayOf(3), byteArrayOf(4))
+                assertTrue(runCatching { storage.publishPreviews(first, byteArrayOf(1), byteArrayOf(2)) }.isFailure)
+                assertArrayEquals(byteArrayOf(3), storage.loadFlattenedBytes(PROJECT))
+                assertArrayEquals(byteArrayOf(4), storage.thumbnailFile(PROJECT).readBytes())
+                val priorImage = old.sources.single { it.path == ProjectStorage.FLATTENED_NAME }
+                assertArrayEquals(byteArrayOf(1), priorImage.openStream().use { it.readBytes() })
+            }
+        }
+
+    @Test
+    fun interruptedReplacementRestoresPreviewsAndNeverDiscardsNewerRecovery() =
+        runBlocking {
+            val first = storage.commitDocument(PROJECT, document(null))
+            storage.publishPreviews(first, byteArrayOf(1), byteArrayOf(2))
+            val saved = first.file.readBytes()
+            val previews = listOf(storage.flattenedFile(PROJECT), storage.thumbnailFile(PROJECT))
+            val boundary = checkNotNull(first.file.parentFile)
+            val failure =
+                runCatching {
+                    PreviewRetirement(first.file, previews, boundary).duringCommit { retire ->
+                        retire()
+                        assertFalse(previews.any { it.exists() })
+                        throw IOException("Interrupted before rename")
+                    }
+                }.exceptionOrNull()
+            assertEquals("Interrupted before rename", failure?.message)
+            assertArrayEquals(saved, first.file.readBytes())
+            assertArrayEquals(byteArrayOf(1), storage.loadFlattenedBytes(PROJECT))
+            assertArrayEquals(byteArrayOf(2), storage.thumbnailFile(PROJECT).readBytes())
+            storage.saveAutosave(PROJECT, document(null).copy(trackedMs = 789))
+            storage.discardAutosave(PROJECT, through = first.generation)
+            assertEquals(789L, requireNotNull(storage.loadAutosave(PROJECT)).trackedMs)
+        }
+
+    @Test
     fun `new save and pruning cannot change the manifest or pixels of a package snapshot`() =
         runBlocking {
             val firstPixels = byteArrayOf(1, 2, 3, 4)

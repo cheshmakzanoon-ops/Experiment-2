@@ -192,6 +192,7 @@ class ExportMemoryUiFlowTest {
                     preserveLayerMasks: Boolean,
                     animationPlayback: Boolean,
                     includeMaterials: Boolean,
+                    animationLoopOverride: Boolean?,
                 ): CanvasExportSnapshot {
                     snapshotCalls++
                     val snapshot =
@@ -202,6 +203,7 @@ class ExportMemoryUiFlowTest {
                             preserveLayerMasks,
                             animationPlayback,
                             includeMaterials,
+                            animationLoopOverride,
                         )
                     if (gateSnapshot) {
                         entered.complete(Unit)

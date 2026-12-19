@@ -8,6 +8,7 @@ import com.artflow.studio.domain.model.layer.Layer
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -91,6 +92,36 @@ class PhysicalAssetCompletenessTest {
             assertEquals(physical, imported.layers.single().physicalPaintFile)
             assertArrayEquals(plane, storage.readRaster(7L, physical))
         }
+
+    @Test fun mismatchedPaintDimensionsRollBackMapImport() =
+        runBlocking {
+            val contents = ArtflowPackage.read(mismatchedPackage())
+            val failure = runCatching { storage.importProject(9L, contents.files) }.exceptionOrNull()
+            assertTrue(failure is IllegalArgumentException && failure.message.orEmpty().contains("Physical paint dimensions"))
+            assertFalse(storage.projectDirectoryExists(9L))
+        }
+
+    @Test fun mismatchedPaintDimensionsRollBackStreamImport() =
+        runBlocking {
+            val archive = temporary.newFile("resized.artflow").apply { writeBytes(mismatchedPackage()) }
+            var created = false
+            ArtflowPackage.openFile(archive).use { contents ->
+                val failure = runCatching { storage.importProjectStream(10L, contents) { created = true } }.exceptionOrNull()
+                assertTrue(failure is IllegalArgumentException && failure.message.orEmpty().contains("Physical paint dimensions"))
+            }
+            assertTrue(created)
+            assertFalse(storage.projectDirectoryExists(10L))
+        }
+
+    private fun mismatchedPackage(): ByteArray =
+        ArtflowPackage.write(
+            "Resized",
+            mapOf(
+                ArtflowPackage.DOCUMENT to CanvasDocumentCodec.encode(document.copy(width = 63)),
+                raster to pixels,
+                physical to plane,
+            ),
+        )
 
     @Test fun importRejectsAManifestWhoseReferencedPhysicalPlaneIsMissing() {
         val packaged =

@@ -126,6 +126,37 @@ class ClipboardTransactionDeviceTest {
         }
 
     @Test
+    fun savedGalleryImagesIncludePersistentFramesWithoutBakingThemIntoTheActiveLayer(): Unit =
+        runBlocking(Dispatchers.Main) {
+            repository.loadOrCreate(projectId, WIDTH, HEIGHT, 72)
+            val pinned = repository.frames().single().id
+            assertTrue(repository.setLayerPixels(repository.getActiveLayerId(), PixelBuffer.filled(WIDTH, HEIGHT, red), "Pin"))
+            repository.addFrame(duplicateCurrent = false)
+            val active = repository.getActiveLayerId()
+            repository.updateAnimationSettings(
+                repository.timeline.value.settings
+                    .copy(foregroundFrameIds = setOf(pinned)),
+            )
+            val expected = IntArray(WIDTH * HEIGHT) { red }
+            assertArrayEquals(expected, requireNotNull(repository.compositeFrame(1)).pixels)
+            assertArrayEquals(expected, repository.compositeAllFrames()[1].pixels)
+            repository.saveCanvas(projectId)
+            listOf(storage.flattenedFile(projectId), storage.thumbnailFile(projectId)).forEach { file ->
+                val image = requireNotNull(BitmapFactory.decodeFile(file.absolutePath))
+                try {
+                    val actual = IntArray(WIDTH * HEIGHT)
+                    image.getPixels(actual, 0, WIDTH, 0, 0, WIDTH, HEIGHT)
+                    assertArrayEquals(expected, actual)
+                } finally {
+                    image.recycle()
+                }
+            }
+            requireNotNull(repository.loadCanvas(projectId))
+            assertTrue(pixels(active).all { it == 0 })
+            assertArrayEquals(expected, requireNotNull(repository.compositeFrame(1)).pixels)
+        }
+
+    @Test
     fun mergedPrivatePinnedPixelsKeepTheirCoverageAndPrivacyAfterSaveAndReopen(): Unit =
         runBlocking(Dispatchers.Main) {
             repository.loadOrCreate(projectId, WIDTH, HEIGHT, 72)

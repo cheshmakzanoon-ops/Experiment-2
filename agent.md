@@ -37,7 +37,7 @@ phase describes · **⛔ unreachable** — the code exists but nothing calls it 
 | 17–24 | Smudge, liquify, clone stamp, healing, gradient, paint bucket, text, shapes | ✅ `PixelBrushes` (smudge/clone/heal) and `LiquifyTool` are driven from `ArtFlowCanvasView`, alongside paint bucket, gradient, text and shapes. Shape drawing lives in `ArtFlowCanvasView`; corner radius and boolean ops are ⬜. |
 | 25–30 | Adjustment layers, layer groups, reference layers, layer linking, filter layers, smart objects | 🟡 Adjustments (`AdjustmentProcessor`) and filter layers (`ImageFilters`, via `addFilterLayer` / `rasterizeFilterLayer`) are wired, and reference layers are set from the layer options. ✅ Layer groups (nested; explicit Normal and other non-Pass Through modes isolate; masked, faded or clipped groups also isolate). 🟡 Persistent linking is part of the November integration; see its verification record. ⬜ Smart objects. |
 | 31–36 | Colour picker, palettes, symmetry, perspective guides, canvas properties, quick menu | ✅ `ColorPanel`, `Palette` with `PaletteCodec` for persistence, `ColorHarmony`, `SymmetryEngine`, `PerspectiveGuide`, `CanvasOperations` and the quick menu. ✅ A fixed hardware-keyboard shortcut table (`core/canvas/KeyboardShortcuts`, 41 bindings, offered to the editor by `MainActivity` before any view sees the key). ⬜ Shortcut remapping. Stylus-button assignments are wired; broad hardware qualification remains open. Palettes can be created, renamed, copied, extended and shared as Procreate `.swatches` (`PaletteEditor`, `ProcreateSwatches`). |
-| 37–42 | Save system, PNG/JPEG export, PSD, PDF, gallery, cloud sync | ✅ Wired: `.artflow` documents (v7: independent material channels, per-layer rasters, frames, timelapse metadata, distinct group scopes and corrected secondary-grain replay; checksum-first v1/v2/v3 migration), autosave with crash recovery, PNG/JPEG/WebP/PDF/PSD export and gallery publishing. ✅ PSD **import**, ⬜ cloud sync. |
+| 37–42 | Save system, PNG/JPEG export, PSD, PDF, gallery, cloud sync | ✅ Wired: `.artflow` documents (v8 with sparse physical paint planes, independent material channels, per-layer rasters, frames, timelapse metadata, distinct group scopes and corrected secondary-grain replay; checksum-first v1/v2/v3 migration), autosave with crash recovery, PNG/JPEG/WebP/PDF/PSD export and gallery publishing. ✅ PSD **import**, ⬜ cloud sync. |
 | 43–50 | Animation timeline, animation export, timelapse, performance, tutorials, settings, QA, release | 🟡 Timeline, onion skinning and GIF/MP4/frame-sequence export work; settings, help centre and onboarding exist, and device regressions cover storage, rendering, duplication, exports and selected UI flows. ⬜ analytics/crash reporting, ⬜ benchmark module (`benchmark` is used for a minified launch smoke test, not a performance benchmark), 🟡 broader physical-device and end-to-end coverage. ✅ Signing configuration is validated; production builds can require it with `-PrequireReleaseSigning=true`. CI can build unsigned candidates, which are not approved releases. |
 
 ### Current integration
@@ -47,7 +47,7 @@ Current implementation and exact-revision verification are tracked in the
 [November 18 integration milestone](docs/release/V1_INTEGRATION_2026-11-18.md) and subsequent
 follow-through. Check the current record and exact-revision CI evidence before starting; failed
 checkpoints remain part of that evidence. Never count an unused helper as a running feature.
-The current document format is v7; keep legacy migration fixtures and checksums intact.
+The current document format is v8. Keep legacy migration fixtures and checksums intact.
 Physical-device/performance and publisher gates remain separate from source publication.
 
 The app supports one editor activity and editable canvas repository per process. A resizable window
@@ -66,7 +66,7 @@ copies already saved by recipients are unaffected.
 
 The [24 October follow-through](docs/PARITY_FOLLOW_THROUGH_2026-10-24.md) adds continuous Smudge
 input/dynamics, atomic clipboard transactions and independently paintable 3D material channels.
-Current `.artflow` storage is v7, with checksum-first migration of older color-only documents.
+Current `.artflow` storage is v8, with sparse physical paint planes and checksum-first migration of older documents.
 See the implementation record and exact-revision Actions results for verification; these additions
 do not establish full Procreate parity. Historical Android 15 / 16 KB failures and later lane results
 remain recorded by revision. Final-source repeated qualification and physical-device acceptance

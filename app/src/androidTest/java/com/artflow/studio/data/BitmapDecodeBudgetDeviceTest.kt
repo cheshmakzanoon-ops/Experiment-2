@@ -68,6 +68,22 @@ class BitmapDecodeBudgetDeviceTest {
     }
 
     @Test
+    fun oddSizeDownsampleSupportsTransparencyWithoutBleedingHiddenBlueIntoRed() {
+        val softRed = 0x80FF0000.toInt()
+        val image = PixelBuffer(127, 65, IntArray(127 * 65) { if (it % 127 < 63) softRed else 0x000000FF })
+        val source = File(directory, "alpha-edge.png").apply { writeBytes(PngCodec.encode(image)) }
+        val picked = requireNotNull(BitmapPixelBridge.decodeUri(context.contentResolver, Uri.fromFile(source), 64, 8 * MIB))
+        val file = requireNotNull(BitmapPixelBridge.decodeFile(source.path, 64, 8 * MIB))
+        listOf(picked, file).forEach { decoded ->
+            assertTrue(decoded.width in 63..64)
+            assertTrue(decoded.height in 32..33)
+            assertEquals(softRed, decoded.getSafe(8, 8))
+            assertEquals(0, decoded.getSafe(56, 8) ushr 24)
+            assertTrue(decoded.pixels.all { it ushr 24 == 0 || it and 0xFF == 0 })
+        }
+    }
+
+    @Test
     fun aTightBudgetSamplesTheActualUriBeforeThePixelArrayCopy() {
         val source = imageFile(512, 256)
         val decoded =
@@ -225,12 +241,14 @@ class BitmapDecodeBudgetDeviceTest {
             val source = File(directory, "orientation-$orientation.jpg")
             val bytes = orientedJpeg(orientation, quadrants = true)
             source.writeBytes(bytes)
-            val picked = requireNotNull(BitmapPixelBridge.decodeUri(context.contentResolver, Uri.fromFile(source), 16, 8 * MIB))
-            val file = requireNotNull(BitmapPixelBridge.decodeFile(source.path, 16, 8 * MIB))
-            listOf(picked, file).forEach { decoded ->
-                assertEquals(if (orientation >= 5) 8 else 16, decoded.width)
-                assertEquals(if (orientation >= 5) 16 else 8, decoded.height)
-                assertCorners(decoded, corners, "EXIF $orientation")
+            for (edge in listOf(16, 32)) {
+                val picked = requireNotNull(BitmapPixelBridge.decodeUri(context.contentResolver, Uri.fromFile(source), edge, 8 * MIB))
+                val file = requireNotNull(BitmapPixelBridge.decodeFile(source.path, edge, 8 * MIB))
+                listOf(picked, file).forEach { decoded ->
+                    assertEquals(if (orientation >= 5) edge / 2 else edge, decoded.width)
+                    assertEquals(if (orientation >= 5) edge else edge / 2, decoded.height)
+                    assertCorners(decoded, corners, "EXIF $orientation edge=$edge")
+                }
             }
             assertArrayEquals(bytes, source.readBytes())
         }

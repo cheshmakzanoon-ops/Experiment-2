@@ -4,7 +4,9 @@ import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.Context
 import android.content.Intent
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.core.content.FileProvider
 import com.artflow.studio.R
 import com.artflow.studio.core.lifecycle.withCleanup
@@ -18,12 +20,13 @@ import java.io.File
 import java.io.IOException
 import kotlin.coroutines.coroutineContext
 
-/** Shares the last saved image of each artwork in [projects]; says so when none of them has been saved yet. */
+/** Share the last saved images. A partial selection needs explicit approval before any URI is granted. */
 internal suspend fun shareProjects(
     viewModel: MainViewModel,
     projects: List<Project>,
     context: Context,
     snackbar: SnackbarHostState,
+    launch: (Context, List<File>) -> Unit = ::shareSavedImages,
 ) {
     viewModel.galleryShares.run(projects.map(Project::id)) {
         val files = mutableListOf<File>()
@@ -31,12 +34,9 @@ internal suspend fun shareProjects(
             try {
                 withCleanup({ ShareExportFiles.finishAll(files) }) {
                     projects.forEach { project -> viewModel.shareablePng(project)?.let(files::add) }
+                    if (!snackbar.confirmImages(context, files.size, projects.size)) return@run
                     coroutineContext.ensureActive()
-                    when {
-                        files.isEmpty() -> snackbar.showSnackbar(context.getString(R.string.galleryscreen_open_artwork_to_share))
-                        files.size == 1 -> sharePng(context, files.single())
-                        else -> sharePngs(context, files)
-                    }
+                    launch(context, files)
                     files.forEach(ShareExportFiles::markPublished)
                     return@run
                 }
@@ -60,11 +60,32 @@ internal suspend fun shareProjects(
     }
 }
 
-/** Opens the system share sheet for several exported PNGs in the app's shareable exports folder. */
-private fun sharePngs(
+private suspend fun SnackbarHostState.confirmImages(
+    context: Context,
+    available: Int,
+    selected: Int,
+): Boolean =
+    when {
+        available == 0 -> {
+            showSnackbar(context.getString(R.string.galleryscreen_open_artwork_to_share))
+            false
+        }
+        available == selected -> true
+        else ->
+            showSnackbar(
+                message = context.getString(R.string.gallery_share_partial, available, selected),
+                actionLabel = context.getString(R.string.gallery_share_saved),
+                withDismissAction = true,
+                duration = SnackbarDuration.Long,
+            ) == SnackbarResult.ActionPerformed
+    }
+
+/** Opens the system share sheet for one or more exported PNGs. */
+private fun shareSavedImages(
     context: Context,
     files: List<File>,
 ) {
+    if (files.size == 1) return sharePng(context, files.single())
     val uris = files.map { FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", it) }
     val clip = ClipData.newRawUri(files.first().name, uris.first())
     uris.drop(1).forEach { clip.addItem(ClipData.Item(it)) }

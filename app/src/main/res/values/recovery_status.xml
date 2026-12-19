@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="recovery_incomplete">Recovery couldn’t finish. Saving is still paused. Try again or decide later.</string>
+    <string name="recovery_unavailable">The autosave couldn’t be opened. Try again or decide later.</string>
+    <string name="recovery_copy_pending">A copy was saved in the gallery. Check it before making another copy. The original autosave still needs review.</string>
+</resources>

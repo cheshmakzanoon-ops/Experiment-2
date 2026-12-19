@@ -102,6 +102,30 @@ class Mp4ColorProfileDeviceTest {
         }
 
     @Test
+    fun scaledAnimationPreservesDifferentColoursDownTheFrame(): Unit =
+        runBlocking {
+            // Distinct horizontal bands expose stale rows when the encoder reuses its 4:2:0 workspace.
+            val bands = listOf(Color.rgb(201, 42, 51), Color.rgb(61, 183, 90), Color.rgb(53, 76, 208), Color.rgb(197, 162, 37))
+            val source = PixelBuffer(32, 64, IntArray(32 * 64) { bands[it / (32 * 16)] })
+            val original = source.pixels.copyOf()
+            val result =
+                exporter
+                    .exportAnimation(
+                        projectId,
+                        "Scaled bands",
+                        listOf(source, source.flippedVertically()),
+                        listOf(120, 300),
+                        ExportOptions(format = ExportFormat.MP4, scale = 2f),
+                    ).getOrThrow()
+            val file = File(result.filePath)
+            assertVideoTrack(file, 64, 128, listOf(0L, 120_000L), 420_000L)
+            val points = bands.indices.map { 32 to it * 32 + 16 }
+            val decoded = Mp4FirstFrameProbe.colors(file, 64, 128, points)
+            points.forEachIndexed { index, (x, y) -> assertColour(decoded[index], x, y, bands[index]) }
+            assertArrayEquals(original, source.pixels)
+        }
+
+    @Test
     fun singleFrameVideoPreservesSrgbColoursAndFinalDuration(): Unit =
         runBlocking {
             val matte = Color.rgb(36, 104, 172)

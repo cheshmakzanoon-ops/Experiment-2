@@ -1,6 +1,8 @@
 package com.artflow.studio.data.export
 
 import android.content.Context
+import com.artflow.studio.core.color.ColorProfile
+import com.artflow.studio.core.color.ColorProfiles
 import com.artflow.studio.core.lifecycle.assertOriginalFailure
 import com.artflow.studio.core.pixels.PixelBuffer
 import com.artflow.studio.data.local.ProjectStorage
@@ -178,6 +180,20 @@ class TimelapseRetentionTest {
 
             assertTrue(failure is ArithmeticException)
             assertRecording(originals)
+        }
+
+    @Test
+    fun wideGamutCaptureConvertsTheBoundedRecordingWithoutChangingSourcePixels() =
+        runBlocking {
+            val ink = 0xFF40B091.toInt()
+            val original = PixelBuffer.filled(96, 64, ink)
+            recorder.capture(PROJECT, original, maxSide = 24, profile = ColorProfile.DISPLAY_P3)
+
+            val converted = ColorProfiles.convert(ink, ColorProfile.DISPLAY_P3, ColorProfile.SRGB)
+            val expected = BitmapPixelBridge.toJpegBytes(PixelBuffer.filled(24, 16, converted), 85, 0xFFFFFFFF.toInt())
+            assertTrue(ink != converted)
+            assertArrayEquals(expected, File(recordingDir, "000000.jpg").readBytes())
+            assertTrue(original.pixels.all { it == ink })
         }
 
     @Test

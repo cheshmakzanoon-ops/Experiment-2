@@ -2,9 +2,13 @@ package com.artflow.studio.data.export
 
 import android.system.Os
 import android.system.OsConstants
+import com.artflow.studio.core.color.ColorProfile
+import com.artflow.studio.core.color.ColorProfiles
 import com.artflow.studio.core.export.ExportFormat
+import com.artflow.studio.core.export.ExportNaming
 import com.artflow.studio.core.export.ExportOptions
 import com.artflow.studio.core.export.ExportResult
+import com.artflow.studio.core.export.FitMode
 import com.artflow.studio.core.lifecycle.withCleanup
 import com.artflow.studio.core.pixels.PixelBuffer
 import com.artflow.studio.data.local.ProjectStorage
@@ -140,11 +144,13 @@ class TimelapseRecorder
             projectId: Long,
             composite: PixelBuffer,
             maxSide: Int = MAX_SIDE,
+            profile: ColorProfile = ColorProfile.SRGB,
             permitted: () -> Boolean = { true },
         ) {
             if (!isEnabled || !permitted() || !isRecording(projectId)) return
             withContext(Dispatchers.Default) {
-                val frame = downscale(composite, maxSide)
+                // Limit the conversion to recording pixels. A full P3 canvas can be much larger.
+                val frame = ColorProfiles.convert(downscale(composite, maxSide), profile, ColorProfile.SRGB)
                 mutex.withLock {
                     if (!isEnabled || !permitted() || !isRecording(projectId)) return@withLock
                     val bytes = BitmapPixelBridge.toJpegBytes(frame, JPEG_QUALITY, 0xFFFFFFFF.toInt())
@@ -232,9 +238,8 @@ class TimelapseRecorder
                         require(files.isNotEmpty()) { "Nothing has been recorded yet — draw something first" }
                         val first = decode(files.first())
                         // Large recordings fall back to 720p on devices whose encoder cannot take their size.
-                        val fitted = if (Mp4Encoder.supports(first.width, first.height)) first else downscale(first, MAX_SIDE)
-                        val width = max(16, (fitted.width + 1) and -2)
-                        val height = max(16, (fitted.height + 1) and -2)
+                        val limit = if (Mp4Encoder.supports(first.width, first.height)) Int.MAX_VALUE else MAX_SIDE
+                        val (width, height) = frameSize(first, limit)
                         val perFrame =
                             if (fullLength) {
                                 MIN_FRAME_MS
@@ -249,11 +254,11 @@ class TimelapseRecorder
                         val fileName = if (fullLength) "$safeName timelapse.mp4" else "$safeName timelapse 30s.mp4"
                         val temp = File.createTempFile("timelapse", ".mp4", storage.exportsDir(projectId))
                         try {
-                            val options = ExportOptions(format = ExportFormat.MP4, backgroundColor = 0xFFFFFFFF.toInt())
+                            val options = ExportOptions(format = ExportFormat.MP4, backgroundColor = WHITE_MATTE)
                             withContext(Dispatchers.Default) {
                                 Mp4Encoder.encode(temp, width, height, files.size, delays, options) { index ->
                                     val decoded = if (index == 0) first else decode(files[index])
-                                    if (decoded.width == width && decoded.height == height) decoded else decoded.scaled(width, height)
+                                    fitVideoFrame(decoded, width, height)
                                 }
                             }
                             val file = storage.saveExportFromFile(projectId, fileName, temp)
@@ -291,14 +296,46 @@ class TimelapseRecorder
             source: PixelBuffer,
             maxSide: Int,
         ): PixelBuffer {
+            val (width, height) = frameSize(source, maxSide)
+            return source.scaled(width, height)
+        }
+
+        private fun frameSize(
+            source: PixelBuffer,
+            maxSide: Int,
+        ): Pair<Int, Int> {
             val longest = max(source.width, source.height)
             val factor = if (longest > maxSide) maxSide.toFloat() / longest else 1f
             val width = max(16, ((source.width * factor).roundToInt() + 1) and -2)
             val height = max(16, ((source.height * factor).roundToInt() + 1) and -2)
-            return if (width == source.width && height == source.height) source.copy() else source.scaled(width, height)
+            return width to height
         }
 
         companion object {
+            /** A crop or rotation can change the canvas aspect ratio after the first recorded JPEG. */
+            internal suspend fun fitVideoFrame(
+                source: PixelBuffer,
+                width: Int,
+                height: Int,
+            ): PixelBuffer {
+                if (source.width == width && source.height == height) return source
+                val fit = ExportNaming.applyFit(source.width, source.height, width, height, FitMode.FIT)
+                val output = PixelBuffer.filled(width, height, WHITE_MATTE)
+                val scaleX = source.width.toFloat() / fit.drawWidth
+                val scaleY = source.height.toFloat() / fit.drawHeight
+                // Match PixelBuffer.scaled's edge sampling directly in the matte to avoid a second resized buffer.
+                for (y in 0 until fit.drawHeight) {
+                    currentCoroutineContext().ensureActive()
+                    val sy = ((y + 0.5f) * scaleY).coerceIn(0.5f, source.height - 0.5f)
+                    val row = (fit.offsetY + y) * width + fit.offsetX
+                    for (x in 0 until fit.drawWidth) {
+                        val sx = ((x + 0.5f) * scaleX).coerceIn(0.5f, source.width - 0.5f)
+                        output.pixels[row + x] = source.sampleBilinear(sx, sy)
+                    }
+                }
+                return output
+            }
+
             /** At most [count] frames spread evenly from first to last. */
             internal fun sampled(
                 files: List<File>,
@@ -312,6 +349,7 @@ class TimelapseRecorder
             private const val EXTENSION = ".jpg"
             const val MAX_FRAMES = 3_600
             private const val MAX_SIDE = 1_280
+            private const val WHITE_MATTE = 0xFFFFFFFF.toInt()
             private const val JPEG_QUALITY = 85
             private const val TARGET_DURATION_MS = 30_000
             private const val MIN_FRAME_MS = 33

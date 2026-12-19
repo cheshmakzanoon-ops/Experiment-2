@@ -9,17 +9,17 @@ import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.key
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
 import com.artflow.studio.core.export.ExportOptions
 import com.artflow.studio.core.export.ExportResult
 import com.artflow.studio.presentation.ui.viewmodel.CanvasViewModel
-import com.artflow.studio.presentation.ui.viewmodel.ExportUiState
+import com.artflow.studio.presentation.ui.viewmodel.ExportPrompt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import java.io.IOException
@@ -40,28 +40,8 @@ data class ExportActions(
 fun rememberExportActions(viewModel: CanvasViewModel): ExportActions {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var documentSource by rememberSaveable { mutableStateOf<String?>(null) }
-    var gallerySource by rememberSaveable { mutableStateOf<String?>(null) }
-    val saveDocument =
-        rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { response ->
-            val source = documentSource
-            documentSource = null
-            val destination = response.data?.data
-            if (response.resultCode == Activity.RESULT_OK && source != null && destination != null) {
-                viewModel.saveExportToDocument(source, destination)
-            }
-        }
-    val requestWrite =
-        rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-            val source = gallerySource
-            gallerySource = null
-            val result = (viewModel.exportState.value as? ExportUiState.Done)?.result
-            when {
-                !granted -> viewModel.notify("Storage permission was not granted. Use Save file instead.")
-                result != null && result.filePath == source -> viewModel.exportToGallery(result)
-                else -> viewModel.notify("Please export again to save this artwork to the gallery")
-            }
-        }
+    val prompt by viewModel.exportPrompt.collectAsState()
+    prompt?.let { request -> key(request.id) { ExportLauncher(request) } }
     return ExportActions(
         export = { viewModel.export(it) },
         dismissResult = viewModel::resetExportState,
@@ -73,29 +53,50 @@ fun rememberExportActions(viewModel: CanvasViewModel): ExportActions {
         open = { result ->
             scope.launch { openSafely(viewModel::notify) { viewModel.launchExport(result, open = true, context::startActivity) } }
         },
-        saveFile = { result ->
-            documentSource = result.filePath
-            openSafely(viewModel::notify) {
-                saveDocument.launch(
-                    Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
-                        addCategory(Intent.CATEGORY_OPENABLE)
-                        type = result.format.mimeType
-                        putExtra(Intent.EXTRA_TITLE, result.fileName)
-                    },
-                )
-            }
-        },
+        saveFile = viewModel::saveExportToDocument,
         gallery = { result ->
-            if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P &&
-                ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED
-            ) {
-                gallerySource = result.filePath
-                requestWrite.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
-            } else {
-                viewModel.exportToGallery(result)
-            }
+            val needsPermission =
+                Build.VERSION.SDK_INT <= Build.VERSION_CODES.P &&
+                    ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_EXTERNAL_STORAGE) !=
+                    PackageManager.PERMISSION_GRANTED
+            viewModel.exportToGallery(result, needsPermission)
         },
     )
+}
+
+/** Each platform callback closes over a single request. Recreated activities only reattach the launcher. */
+@Composable
+private fun ExportLauncher(request: ExportPrompt<*>) {
+    when (request) {
+        is ExportPrompt.Document -> {
+            val picker =
+                rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { response ->
+                    request.respond {
+                        if (response.resultCode == Activity.RESULT_OK) requireNotNull(response.data?.data) else null
+                    }
+                }
+            LaunchedEffect(request) {
+                request.launchOnce {
+                    picker.launch(
+                        Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                            addCategory(Intent.CATEGORY_OPENABLE)
+                            type = request.result.format.mimeType
+                            putExtra(Intent.EXTRA_TITLE, request.result.fileName)
+                        },
+                    )
+                }
+            }
+        }
+        is ExportPrompt.Gallery -> {
+            val permission =
+                rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+                    request.respond { granted }
+                }
+            LaunchedEffect(request) {
+                request.launchOnce { permission.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE) }
+            }
+        }
+    }
 }
 
 private inline fun openSafely(

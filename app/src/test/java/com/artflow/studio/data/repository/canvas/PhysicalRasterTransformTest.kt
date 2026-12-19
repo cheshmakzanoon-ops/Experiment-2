@@ -1,6 +1,7 @@
 package com.artflow.studio.data.repository.canvas
 
 import android.content.Context
+import com.artflow.studio.core.canvas.SeamlessTileMode
 import com.artflow.studio.core.pixels.LayerTransform
 import com.artflow.studio.data.local.ProjectStorage
 import com.artflow.studio.domain.model.brush.BrushParams
@@ -52,6 +53,45 @@ class PhysicalRasterTransformTest {
         repository.endStroke(stroke)
         return layer
     }
+
+    @Test
+    fun newArtworkDoesNotInheritAnotherArtworksLightingOrWrapping() =
+        runTest {
+            repository.loadOrCreate(99L, 64, 64, 72)
+            repository.setSeamlessTileMode(SeamlessTileMode.BOTH)
+            repository.setPhysicalLighting(130f, 25f, 0.2f)
+            repository.saveCanvas(99L)
+            repository.loadOrCreate(100L, 64, 64, 72)
+            assertEquals(SeamlessTileMode.NONE, repository.seamlessTileMode())
+            assertEquals(45f, repository.physicalLightAngle(), 0f)
+            assertEquals(35f, repository.physicalLightElevation(), 0f)
+            assertEquals(0.5f, repository.physicalImpastoDepth(), 0f)
+            repository.loadCanvas(99L)
+            assertEquals(SeamlessTileMode.BOTH, repository.seamlessTileMode())
+            assertEquals(130f, repository.physicalLightAngle(), 0f)
+        }
+
+    @Test
+    fun aLocalPreviewCrossingACachedTileEdgeMatchesFullImpastoLighting() =
+        runTest {
+            repository.loadOrCreate(99L, 320, 128, 72)
+            val brush = BrushParams(size = 24f, physicalMode = PhysicalPaintMode.IMPASTO_OIL, impastoThickness = 0.9f)
+            repository.setStrokeColor(0xFF4660A0.toInt())
+            val stroke = repository.beginStroke(85f, 60f, 1f, brush, repository.getActiveLayerId(), timestamp = 0L)
+            repository.continueStroke(stroke, 190f, 60f, 1f, timestamp = 50L)
+            repository.endStroke(stroke)
+            val layer = repository.addLayer("Foreground")
+            repository.compositePreviewFrame()
+            for (x in listOf(103f, 142f, 123f)) {
+                val foreground = repository.beginStroke(x, 60f, 1f, BrushParams(size = 5f), layer.id, timestamp = 0L)
+                val local = requireNotNull(repository.compositePreviewFrame())
+                assertNotNull(local.dirty)
+                assertArrayEquals(requireNotNull(repository.compositePreview()).pixels, local.buffer.pixels)
+                repository.endStroke(foreground)
+                val committed = requireNotNull(repository.compositePreviewFrame())
+                assertArrayEquals(requireNotNull(repository.compositePreview()).pixels, committed.buffer.pixels)
+            }
+        }
 
     @Test
     fun movedPhysicalPaintSurvivesUndoRedoAndSaveReopen() =

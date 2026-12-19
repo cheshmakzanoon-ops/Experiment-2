@@ -52,6 +52,86 @@ class RecoverySessionSafetyTest {
     @get:Rule val temporary = TemporaryFolder()
 
     @Test
+    fun discardAndLeavePreservesAnEarlierDismissedRecoveryOnReopen() =
+        runTest {
+            Dispatchers.setMain(UnconfinedTestDispatcher(testScheduler))
+            val fixture = Fixture(temporary.newFolder("leave"))
+            val viewModel = fixture.viewModel(fixture.canvas, fixture.projects())
+            try {
+                fixture.prepareRecovery()
+                val recovery = fixture.storage.autosaveFile(FIRST).readBytes()
+                viewModel.open(FIRST)
+                await { viewModel.uiState.first { it is CanvasUiState.Ready } }
+                viewModel.dismissRecovery()
+                fixture.canvas.addLayer("Discard this session")
+                val left = CompletableDeferred<Unit>()
+                viewModel.discardChanges { left.complete(Unit) }
+                await { left.await() }
+                assertArrayEquals(recovery, fixture.storage.autosaveFile(FIRST).readBytes())
+                fixture.canvas.loadCanvas(FIRST)
+                assertTrue(fixture.canvas.hasUnresolvedRecovery(FIRST))
+                fixture.canvas.recoverAutosave(FIRST)
+                assertTrue(fixture.canvas.getAllLayers().any { it.name == "Recovered work" })
+                assertFalse(fixture.canvas.getAllLayers().any { it.name == "Discard this session" })
+            } finally {
+                viewModel.viewModelScope.cancel()
+                fixture.close()
+                Dispatchers.resetMain()
+            }
+        }
+
+    @Test
+    fun savingRecoverySeparatelyKeepsNewEditsAndExcludesCompetingDialogActions() =
+        runTest {
+            Dispatchers.setMain(UnconfinedTestDispatcher(testScheduler))
+            val fixture = Fixture(temporary.newFolder("saveCopy"))
+            val gate = CompletableDeferred<Unit>()
+            val copied = CompletableDeferred<Unit>()
+            var copies = 0
+            val projects =
+                object : ProjectRepository by fixture.projects() {
+                    override suspend fun copyRecovery(projectId: Long): Long {
+                        copies++
+                        fixture.storage.copyRecovery(projectId, SECOND)
+                        copied.complete(Unit)
+                        gate.await()
+                        return SECOND
+                    }
+                }
+            val viewModel = fixture.viewModel(fixture.canvas, projects)
+            try {
+                fixture.prepareRecovery()
+                viewModel.open(FIRST)
+                await { viewModel.uiState.first { it is CanvasUiState.Ready } }
+                fixture.canvas.addLayer("Live edits")
+                viewModel.saveRecoveryCopy()
+                await { copied.await() }
+                viewModel.saveRecoveryCopy()
+                viewModel.discardRecovery()
+                viewModel.recoverAutosave()
+                assertTrue(viewModel.resolvingRecovery.value)
+                assertTrue(fixture.canvas.hasUnresolvedRecovery(FIRST))
+                gate.complete(Unit)
+                await { viewModel.resolvingRecovery.first { !it } }
+
+                assertEquals(1, copies)
+                assertFalse((viewModel.uiState.value as CanvasUiState.Ready).recoveryAvailable)
+                assertFalse(fixture.storage.hasAutosave(FIRST))
+                assertTrue(fixture.canvas.hasUnsavedChanges())
+                fixture.canvas.saveCanvas(FIRST)
+                fixture.canvas.loadCanvas(SECOND)
+                assertTrue(fixture.canvas.getAllLayers().any { it.name == "Recovered work" })
+                assertFalse(fixture.canvas.getAllLayers().any { it.name == "Live edits" })
+                fixture.canvas.loadCanvas(FIRST)
+                assertTrue(fixture.canvas.getAllLayers().any { it.name == "Live edits" })
+            } finally {
+                viewModel.viewModelScope.cancel()
+                fixture.close()
+                Dispatchers.resetMain()
+            }
+        }
+
+    @Test
     fun delayedRecoveryCannotReplaceANewlyOpenedArtworkOrItsUnsavedEdits() =
         runTest {
             Dispatchers.setMain(UnconfinedTestDispatcher(testScheduler))
@@ -173,6 +253,47 @@ class RecoverySessionSafetyTest {
         }
 
     @Test
+    fun reopeningWaitsForThePreviousEditorsRecoveryEvenBeforeTheFirstExplicitSave() =
+        runTest {
+            Dispatchers.setMain(UnconfinedTestDispatcher(testScheduler))
+            try {
+                for (hasSaved in listOf(false, true)) {
+                    val fixture = Fixture(temporary.newFolder("reopen-$hasSaved"))
+                    val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+                    val controller = CanvasRecoveryController(fixture.canvas, scope, {}, {}, {})
+                    try {
+                        fixture.canvas.loadOrCreate(FIRST, 8, 6, 72)
+                        if (hasSaved) fixture.canvas.saveCanvas(FIRST)
+                        fixture.canvas.addLayer("Leaving editor")
+                        controller.onProjectOpened(FIRST, false)
+                        val gate = fixture.io.pauseNext()
+                        controller.saveOnBackground(FIRST)
+                        gate.awaitEntered()
+                        scope.cancel()
+                        val before = fixture.io.dispatchCount
+                        val reopening =
+                            async(start = CoroutineStart.UNDISPATCHED) {
+                                if (hasSaved) fixture.canvas.loadCanvas(FIRST) else fixture.canvas.loadOrCreate(FIRST, 8, 6, 72)
+                            }
+                        assertEquals("A partial save must not be read", before, fixture.io.dispatchCount)
+                        gate.resume()
+                        await { requireNotNull(reopening.await()) }
+                        assertTrue(fixture.canvas.hasUnresolvedRecovery(FIRST))
+                        fixture.canvas.discardSessionAutosave(FIRST)
+                        assertTrue(fixture.canvas.hasUnresolvedRecovery(FIRST))
+                        requireNotNull(fixture.canvas.recoverAutosave(FIRST))
+                        assertTrue(fixture.canvas.getAllLayers().any { it.name == "Leaving editor" })
+                    } finally {
+                        scope.cancel()
+                        fixture.close()
+                    }
+                }
+            } finally {
+                Dispatchers.resetMain()
+            }
+        }
+
+    @Test
     fun anAdmittedBackgroundRecoveryFinishesAfterTheEditorScopeCloses() =
         runTest {
             Dispatchers.setMain(UnconfinedTestDispatcher(testScheduler))
@@ -218,6 +339,12 @@ class RecoverySessionSafetyTest {
         val storage = ProjectStorage(context, io)
         val canvas = CanvasRepositoryImpl(storage)
 
+        fun projects(): ProjectRepository =
+            object : ProjectRepository by mock(ProjectRepository::class.java) {
+                override suspend fun getProjectById(projectId: Long): Project =
+                    Project(projectId, "Artwork $projectId", "", null, 8, 6, 72, 1, 1)
+            }
+
         fun viewModel(
             repository: CanvasRepository,
             projects: ProjectRepository,
@@ -249,6 +376,9 @@ class RecoverySessionSafetyTest {
         private var pending: Gate? = null
         private val gates = mutableListOf<Gate>()
 
+        @Volatile var dispatchCount = 0
+            private set
+
         @Synchronized
         fun pauseNext(): Gate {
             check(pending == null)
@@ -262,7 +392,11 @@ class RecoverySessionSafetyTest {
             context: CoroutineContext,
             block: Runnable,
         ) {
-            val gate = synchronized(this) { pending.also { pending = null } }
+            val gate =
+                synchronized(this) {
+                    dispatchCount++
+                    pending.also { pending = null }
+                }
             if (gate == null) Dispatchers.IO.dispatch(context, block) else gate.hold { Dispatchers.IO.dispatch(context, block) }
         }
 

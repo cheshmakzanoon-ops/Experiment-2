@@ -146,9 +146,10 @@ object Tutorials {
             ),
             TutorialStep(
                 "Export",
-                "PNG, JPEG, WebP, TIFF, PDF, layered PSD and layers as PNG files for stills; GIF, animated PNG, " +
-                    "MP4, a zipped PNG sequence and a multi-page PDF for animations and pages. Display P3 canvases " +
-                    "keep their colour profile in PNG and JPEG and are converted to sRGB for other formats. " +
+                "Save an ArtFlow artwork to keep your layers and frames editable. " +
+                    "Display P3 canvases keep their colour profile in JPEG, PNG, animated PNG, PNG layer and frame " +
+                    "archives, and supported Procreate exports. GIF and MP4 use sRGB. " +
+                    "You can also export WebP, TIFF, PDF, layered PSD and multi-page PDF. " +
                     "Actions > Video controls recording, replay and export of captured timelapse frames. " +
                     "Quick edits can share a frame, and long recordings retain fewer frames.",
                 "flow.export",
@@ -161,7 +162,8 @@ object Tutorials {
                     "the model with the current brush, Turn mode or two fingers spin and zoom it. " +
                     "Touch and hold an artwork and drop it on another to make a stack, or use Select to stack, " +
                     "duplicate or delete several at once. With Autosave enabled, ArtFlow periodically keeps a recovery copy. " +
-                    "Reopening an artwork offers recovery when an unsaved copy is available.",
+                    "When you reopen the artwork, choose Save as copy to keep the recovered work separately. " +
+                    "Decide later pauses saving until you review the autosave.",
                 "flow.saving",
             ),
             TutorialStep(

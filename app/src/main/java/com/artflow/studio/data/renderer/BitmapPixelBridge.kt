@@ -309,6 +309,9 @@ object BitmapPixelBridge {
         val options =
             BitmapFactory.Options().apply {
                 inSampleSize = plan.sampleSize
+                // Full-size photos go directly to getPixels, so retain low-alpha RGB precision.
+                // Sampled decodes keep alpha-weighted filtering, as on the ImageDecoder path.
+                inPremultiplied = plan.sampleSize > 1
                 inPreferredConfig = Bitmap.Config.ARGB_8888
                 inScaled = false
             }
@@ -364,9 +367,14 @@ object BitmapPixelBridge {
                         )
                     plan = target
                     decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
-                    // Unlike targetSampleSize, the exact bounded size leaves no decoder-specific
-                    // rounding above the allocation plan. ImageDecoder handles EXIF orientation.
-                    decoder.setTargetSize(target.width, target.height)
+                    // ImageDecoder handles EXIF orientation. Request straight pixels only at native
+                    // size because scaling a translucent image can require premultiplied pixels.
+                    if (target.sampleSize == 1) {
+                        decoder.isUnpremultipliedRequired = true
+                    } else {
+                        // Specify exact dimensions to prevent rounding above the allocation plan.
+                        decoder.setTargetSize(target.width, target.height)
+                    }
                 }
             importedPixels(bitmap, plan)
         }

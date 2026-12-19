@@ -68,6 +68,9 @@ interface CanvasRepository {
     /** True when an autosave exists that has not yet been recovered or explicitly discarded. */
     suspend fun hasUnresolvedRecovery(projectId: Long): Boolean
 
+    /** A failed primary load can show recovery choices, but its temporary blank canvas is never artwork. */
+    val isRecoveryPlaceholder: Boolean get() = false
+
     /** Restores the autosave copy; used by the crash-recovery prompt. */
     suspend fun recoverAutosave(projectId: Long): CanvasState?
 
@@ -92,6 +95,15 @@ interface CanvasRepository {
 
     /** Explicitly discards only the recovery snapshot, never the saved artwork. */
     suspend fun discardRecovery(projectId: Long)
+
+    /** Releases recovery protection only if the new artwork contains this exact snapshot. */
+    suspend fun finishRecoveryCopy(
+        projectId: Long,
+        copyId: Long,
+    )
+
+    /** Discard this session's work on exit, preserving recovery offered when the artwork opened. */
+    suspend fun discardSessionAutosave(projectId: Long)
 
     /** True when there are unsaved changes. */
     fun hasUnsavedChanges(): Boolean
@@ -389,6 +401,9 @@ interface CanvasRepository {
      * with the document and restored when it is opened again.
      */
     fun savedSelections(): List<SelectionMask> = emptyList()
+
+    /** A new value signals a change to the saved slots, including transforms and history traversal. */
+    val savedSelectionRevision: Long get() = -1L
 
     /** Replaces the saved-selection slots; the next document save stores them with the artwork. */
     fun setSavedSelections(masks: List<SelectionMask>) = Unit
@@ -840,6 +855,8 @@ interface CanvasRepository {
      * Captures pixels, layer properties, selection and frame timing from one document revision.
      * [animationPlayback] filters all-frame requests before allocation, then records the encoded
      * cycle in [CanvasExportSnapshot.frameOrder]. Other all-frame requests retain every source frame.
+     * [animationLoopOverride] lets a file's repeat setting determine the last ping-pong hold
+     * without changing the original timeline. A null value follows the editor's playback settings.
      */
     suspend fun exportSnapshot(
         allFrames: Boolean,
@@ -848,6 +865,7 @@ interface CanvasRepository {
         preserveLayerMasks: Boolean = false,
         animationPlayback: Boolean = false,
         includeMaterials: Boolean = false,
+        animationLoopOverride: Boolean? = null,
     ): CanvasExportSnapshot
 
     /** Layer rasters alongside their properties, for PSD export. */
@@ -867,6 +885,9 @@ interface CanvasRepository {
 
     /** Undo the most recent operation. Returns true when something was undone. */
     fun undo(): Boolean
+
+    /** A shape drag removes the previous stroke temporarily. It must be possible to put it back. */
+    fun undoForShapeEdit(): Boolean = undo()
 
     /** Redo the most recently undone operation. */
     fun redo(): Boolean

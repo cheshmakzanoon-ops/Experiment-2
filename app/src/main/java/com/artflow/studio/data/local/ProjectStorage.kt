@@ -2,6 +2,7 @@ package com.artflow.studio.data.local
 
 import android.content.Context
 import com.artflow.studio.core.render.CustomGrains
+import com.artflow.studio.core.render.PhysicalPaintPlane
 import com.artflow.studio.data.export.ArtflowPackage
 import com.artflow.studio.data.export.StagedImport
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -13,11 +14,14 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import timber.log.Timber
+import java.io.BufferedOutputStream
 import java.io.ByteArrayInputStream
+import java.io.DataInputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
+import java.io.OutputStream
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.StandardCopyOption
@@ -132,15 +136,30 @@ class ProjectStorage
         suspend fun saveDocument(
             projectId: Long,
             document: CanvasDocument,
-        ): File =
+        ): File = commitDocument(projectId, document).file
+
+        /** [StorageCommitTime] orders each new primary strictly after both previous manifests. */
+        internal data class CommittedDocument(
+            val projectId: Long,
+            val file: File,
+            val generation: Long,
+        )
+
+        internal suspend fun commitDocument(
+            projectId: Long,
+            document: CanvasDocument,
+        ): CommittedDocument =
             withContext(ioDispatcher) {
                 val bytes = encodeDocument(document)
                 rasterRetentionMutex.withLock {
                     val file = documentFile(projectId)
                     val previous = maxOf(file.lastModified(), autosaveFile(projectId).lastModified())
-                    writeAtomically(file, previous) { out -> out.write(bytes) }
+                    val previews = listOf(flattenedFile(projectId), thumbnailFile(projectId))
+                    PreviewRetirement(file, previews, context.filesDir).duringCommit { retire ->
+                        writeAtomically(file, previous, beforeCommit = retire) { out -> out.write(bytes) }
+                    }
                     Timber.d("Saved project $projectId (v${document.version}, ${document.resolvedFrames().size} frames)")
-                    file
+                    CommittedDocument(projectId, file, file.lastModified())
                 }
             }
 
@@ -169,13 +188,56 @@ class ProjectStorage
             }
         }
 
-        suspend fun discardAutosave(projectId: Long) =
-            withContext(ioDispatcher) {
-                rasterRetentionMutex.withLock {
-                    val file = autosaveFile(projectId)
-                    check(!file.exists() || file.delete()) { "Could not discard the recovery snapshot" }
+        suspend fun discardAutosave(
+            projectId: Long,
+            through: Long = Long.MAX_VALUE,
+        ) = withContext(ioDispatcher) {
+            rasterRetentionMutex.withLock {
+                val file = autosaveFile(projectId)
+                check(!file.exists() || file.lastModified() > through || file.delete()) {
+                    "Could not discard the recovery snapshot"
                 }
             }
+        }
+
+        /** A Room commit must precede this step. A later autosave must never be cleared by an earlier copy. */
+        internal suspend fun retireCopiedAutosave(
+            projectId: Long,
+            copyId: Long,
+        ) = withContext(ioDispatcher) {
+            require(copyId != projectId)
+            rasterRetentionMutex.withLock {
+                val source = autosaveFile(projectId)
+                val copy = documentFile(copyId)
+                check(source.length() in 1..documentByteLimit && source.length() == copy.length() && sameContents(source, copy)) {
+                    "The autosave has changed. Review it again before saving."
+                }
+                coroutineContext.ensureActive()
+                check(source.delete()) { "The copy was saved, but the original autosave could not be cleared." }
+            }
+        }
+
+        private fun sameContents(
+            source: File,
+            copy: File,
+        ): Boolean =
+            source.inputStream().use { input ->
+                DataInputStream(copy.inputStream()).use { saved -> sameContents(input, saved) }
+            }
+
+        private fun sameContents(
+            input: FileInputStream,
+            copy: DataInputStream,
+        ): Boolean {
+            val original = ByteArray(DEFAULT_BUFFER_SIZE)
+            val saved = ByteArray(DEFAULT_BUFFER_SIZE)
+            while (true) {
+                val count = input.read(original)
+                if (count < 0) return copy.read() == -1
+                copy.readFully(saved, 0, count)
+                if (!original.contentEquals(saved)) return false
+            }
+        }
 
         suspend fun loadDocument(projectId: Long): CanvasDocument? =
             withContext(ioDispatcher) {
@@ -244,6 +306,22 @@ class ProjectStorage
         // -----------------------------------------------------------------------------------------
         // Composite / thumbnail
         // -----------------------------------------------------------------------------------------
+
+        /** A slow renderer cannot install an older artwork's pixels after another save has committed. */
+        internal suspend fun publishPreviews(
+            commit: CommittedDocument,
+            flattened: ByteArray,
+            thumbnail: ByteArray,
+        ): String =
+            withContext(ioDispatcher) {
+                rasterRetentionMutex.withLock {
+                    check(commit.file.isFile && commit.file.lastModified() == commit.generation) {
+                        "A newer artwork was saved before the preview finished"
+                    }
+                    saveFlattened(commit.projectId, flattened)
+                    saveThumbnail(commit.projectId, thumbnail)
+                }
+            }
 
         suspend fun saveFlattened(
             projectId: Long,
@@ -629,7 +707,7 @@ class ProjectStorage
                         }
                         writeAtomically(documentFile(projectId)) { it.write(manifest) }
                         val document = decodeDocument(documentFile(projectId), projectId)
-                        referencedFiles(document).forEach { requireNotNull(readRaster(projectId, it)) }
+                        validateImportedAssets(projectId, document)
                         restoreGrainsAndAuditDependencies(dependenciesBytes, grainEntries, document, admittedImport)
                         completed = true
                         document
@@ -691,7 +769,7 @@ class ProjectStorage
                         }
                         writeAtomically(documentFile(projectId)) { it.write(manifest) }
                         val document = decodeDocument(documentFile(projectId), projectId)
-                        referencedFiles(document).forEach { requireNotNull(readRaster(projectId, it)) }
+                        validateImportedAssets(projectId, document)
                         val (missingFonts, missingGrains) =
                             restoreGrainsAndAuditDependencies(dependenciesBytes, grainEntries, document, admittedImport)
                         completed = true
@@ -707,6 +785,22 @@ class ProjectStorage
                     }
                 }
             }
+
+        private suspend fun validateImportedAssets(
+            projectId: Long,
+            document: CanvasDocument,
+        ) {
+            // Early v8 writers could resize the color layer but leave its physical plane at the old size.
+            val paintFiles =
+                document
+                    .resolvedFrames()
+                    .flatMap { it.layers }
+                    .mapNotNullTo(mutableSetOf()) { it.physicalPaintFile }
+            referencedFiles(document).forEach { path ->
+                val bytes = requireNotNull(readRaster(projectId, path))
+                if (path in paintFiles) PhysicalPaintPlane.requireMatchingDimensions(bytes, document.width, document.height)
+            }
+        }
 
         /** The same texture owner crosses file installation and repository publication. */
         internal fun beginGrainImport(): GrainStorage.ImportTransaction = GrainStorage.ImportTransaction()
@@ -831,6 +925,7 @@ class ProjectStorage
         /** Captures a duplication's saved and recovery generations before either can be pruned. */
         private suspend fun <T> withCopySnapshot(
             projectId: Long,
+            recoveryOnly: Boolean,
             block: suspend (CopySnapshot) -> T,
         ): T =
             PackageAssetSnapshots().use { assets ->
@@ -838,8 +933,15 @@ class ProjectStorage
                 try {
                     val snapshot =
                         rasterRetentionMutex.withLock {
-                            val saved = copyManifest(projectId, DOCUMENT_NAME)
-                            val recovery = copyManifest(projectId, AUTOSAVE_NAME)
+                            // A damaged primary is one reason recovery may be the only usable generation.
+                            val autosave = copyManifest(projectId, AUTOSAVE_NAME)
+                            val saved =
+                                if (recoveryOnly) {
+                                    checkNotNull(autosave) { "This autosave is no longer available" }
+                                } else {
+                                    copyManifest(projectId, DOCUMENT_NAME)
+                                }
+                            val recovery = if (recoveryOnly) null else autosave
                             pinned = listOfNotNull(saved, recovery).flatMap { referencedFiles(it.document) }.distinct()
                             pinRasters(projectId, pinned)
                             val sources =
@@ -851,7 +953,9 @@ class ProjectStorage
                                         }
                                         ArtflowPackage.EntrySource(relative) { FileInputStream(file) }
                                     }.toMutableList()
-                            listOf(FLATTENED_NAME, THUMBNAIL_NAME, MODEL_NAME).forEach { name ->
+                            // Previews belong to the primary. Copying them would let Share publish unrelated pixels.
+                            val assetsToCopy = if (recoveryOnly) listOf(MODEL_NAME) else listOf(FLATTENED_NAME, THUMBNAIL_NAME, MODEL_NAME)
+                            assetsToCopy.forEach { name ->
                                 val file = resolve(projectId, name)
                                 if (file.isFile) {
                                     val limit = if (name == MODEL_NAME) MAX_MODEL_BYTES else MAX_RASTER_BYTES
@@ -891,10 +995,23 @@ class ProjectStorage
             sourceId: Long,
             destinationId: Long,
             onDestinationCreated: () -> Unit = {},
+        ): CanvasDocument? = copySnapshot(sourceId, destinationId, false, onDestinationCreated)
+
+        internal suspend fun copyRecovery(
+            sourceId: Long,
+            destinationId: Long,
+            onDestinationCreated: () -> Unit = {},
+        ): CanvasDocument = checkNotNull(copySnapshot(sourceId, destinationId, true, onDestinationCreated))
+
+        private suspend fun copySnapshot(
+            sourceId: Long,
+            destinationId: Long,
+            recoveryOnly: Boolean,
+            onDestinationCreated: () -> Unit,
         ): CanvasDocument? =
             withContext(ioDispatcher) {
                 require(sourceId > 0 && destinationId > 0 && sourceId != destinationId) { "Invalid project copy" }
-                withCopySnapshot(sourceId) { snapshot ->
+                withCopySnapshot(sourceId, recoveryOnly) { snapshot ->
                     val destination = ownedPath("projects/$destinationId")
                     check(
                         !Files.exists(destination.toPath(), LinkOption.NOFOLLOW_LINKS),
@@ -947,21 +1064,41 @@ class ProjectStorage
             projectId: Long,
             fileName: String,
             bytes: ByteArray,
+        ): File {
+            require(bytes.isNotEmpty()) { "The export is empty" }
+            val coroutine = currentCoroutineContext()
+            return writeExport(projectId, fileName) { out ->
+                var offset = 0
+                while (offset < bytes.size) {
+                    coroutine.ensureActive()
+                    val count = minOf(DEFAULT_BUFFER_SIZE, bytes.size - offset)
+                    out.write(bytes, offset, count)
+                    offset += count
+                }
+            }
+        }
+
+        /** Stream directly into the atomic staging file. Only a completed, nonempty export can replace the old one. */
+        internal suspend fun writeExport(
+            projectId: Long,
+            fileName: String,
+            writer: (OutputStream) -> Unit,
         ): File =
             withContext(ioDispatcher) {
                 require(fileName.isNotBlank() && fileName.length <= 180 && fileName !in setOf(".", "..")) { "Invalid export filename" }
                 require(fileName.none { it == '/' || it == '\\' || it.code < 32 }) { "Export filename must not contain a path" }
-                require(bytes.isNotEmpty()) { "The export is empty" }
                 val coroutine = currentCoroutineContext()
                 val file = File(exportsDir(projectId), fileName)
                 writeAtomically(file, null, beforeCommit = coroutine::ensureActive) { out ->
-                    var offset = 0
-                    while (offset < bytes.size) {
-                        coroutine.ensureActive()
-                        val count = minOf(DEFAULT_BUFFER_SIZE, bytes.size - offset)
-                        out.write(bytes, offset, count)
-                        offset += count
-                    }
+                    coroutine.ensureActive()
+                    // A ZIP writer closes its delegate. Keep the descriptor open for sync in writeAtomically.
+                    val stream =
+                        object : BufferedOutputStream(out) {
+                            override fun close() = flush()
+                        }
+                    writer(stream)
+                    stream.flush()
+                    require(out.channel.size() > 0L) { "The export is empty" }
                 }
                 file
             }
@@ -1040,6 +1177,7 @@ class ProjectStorage
 
         fun deleteProjectFiles(projectId: Long) {
             require(projectId > 0) { "Invalid project id" }
+            context.applicationContext?.let { ReferenceImages.set(it, projectId, null) }
             listOf(File(context.filesDir, "projects/$projectId"), File(context.filesDir, "$EXPORTS_DIR/$projectId")).forEach { dir ->
                 StorageFileTree.delete(dir, context.filesDir)
             }

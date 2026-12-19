@@ -31,39 +31,45 @@ internal suspend fun renderedExport(
             preserveLayerMasks = resolved.format == ExportFormat.PSD || resolved.format == ExportFormat.PROCREATE,
             animationPlayback = allFrames && resolved.format.requiresAnimation,
             includeMaterials = resolved.format == ExportFormat.MODEL_OBJ || resolved.format == ExportFormat.MODEL_GLB,
+            animationLoopOverride =
+                when (resolved.format) {
+                    ExportFormat.GIF, ExportFormat.APNG -> resolved.gifLoop
+                    else -> null
+                },
         )
     val order = snapshot.frameOrder
     require(order.isNotEmpty()) { "No visible animated frames in the playback range" }
-    val sourceFrames = order.distinct().associateWith { snapshot.frames[it] }
-    val region = ExportRegion.resolve(sourceFrames.values.toList(), snapshot.selection, resolved.area)
-    // Feathering belongs to the completed stack. Applying it independently to overlapping layers
-    // produces a different alpha/color when another editor composites those layers again.
-    val renderedSelection =
-        resolved.area == ExportArea.SELECTION &&
-            (resolved.format == ExportFormat.PSD || resolved.format == ExportFormat.PROCREATE) &&
-            snapshot.selection?.coverage?.any { (it.toInt() and 0xFF) in 1..254 } == true
-    if (region != null && !allFrames && !resolved.format.requiresAnimation) {
-        exporter.checkStillMemory(
-            sourceFrames.getValue(order.first()),
-            snapshot.layers.map { (layer, pixels) -> LayerRaster(layer.name, pixels, layer) },
-            resolved,
-            snapshot.hasAdjustmentLayers,
-            snapshot.groups,
-            snapshot.layerMasks,
-            snapshot.materialMaps,
-            region,
-            renderedSelection,
-        )
-    }
-    val cropped = sourceFrames.mapValues { (_, pixels) -> ExportRegion.apply(pixels, snapshot.selection, resolved.area, region) }
-    val frames = order.map { cropped.getValue(it) }
-    val delays =
-        resolved.animationFpsOverride?.let { fps -> List(frames.size) { 1000 / fps.coerceIn(1, 60) } }
-            ?: order.map { snapshot.delaysMs[it] }
     val result =
         if (allFrames || resolved.format.requiresAnimation) {
-            exporter.exportAnimation(projectId, name, frames, delays, resolved)
+            // Keep repeated samples as references. The encoder crops one frame at a time after admission.
+            val frames = order.map { snapshot.frames[it] }
+            val delays =
+                resolved.animationFpsOverride?.let { fps -> List(frames.size) { 1000 / fps.coerceIn(1, 60) } }
+                    ?: order.map { snapshot.delaysMs[it] }
+            exporter.exportAnimation(projectId, name, frames, delays, resolved, snapshot.selection)
         } else {
+            val source = snapshot.frames[order.first()]
+            val region = ExportRegion.resolve(listOf(source), snapshot.selection, resolved.area)
+            // Feathering belongs to the completed stack. Applying it independently to overlapping layers
+            // produces a different alpha/color when another editor composites those layers again.
+            val renderedSelection =
+                resolved.area == ExportArea.SELECTION &&
+                    (resolved.format == ExportFormat.PSD || resolved.format == ExportFormat.PROCREATE) &&
+                    snapshot.selection?.coverage?.any { (it.toInt() and 0xFF) in 1..254 } == true
+            if (region != null) {
+                exporter.checkStillMemory(
+                    source,
+                    snapshot.layers.map { (layer, pixels) -> LayerRaster(layer.name, pixels, layer) },
+                    resolved,
+                    snapshot.hasAdjustmentLayers,
+                    snapshot.groups,
+                    snapshot.layerMasks,
+                    snapshot.materialMaps,
+                    region,
+                    renderedSelection,
+                )
+            }
+            val composite = ExportRegion.apply(source, snapshot.selection, resolved.area, region)
             val layers =
                 snapshot.layers.map { (layer, buffer) ->
                     LayerRaster(layer.name, ExportRegion.apply(buffer, snapshot.selection, resolved.area, region), layer)
@@ -74,7 +80,7 @@ internal suspend fun renderedExport(
             exporter.exportStill(
                 projectId,
                 name,
-                frames.first(),
+                composite,
                 layers,
                 resolved,
                 snapshot.hasAdjustmentLayers,

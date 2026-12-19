@@ -21,11 +21,13 @@ import com.artflow.studio.core.export.ExportError
 import com.artflow.studio.core.export.ExportFormat
 import com.artflow.studio.core.export.ExportNaming
 import com.artflow.studio.core.export.ExportOptions
+import com.artflow.studio.core.export.ExportRegion
 import com.artflow.studio.core.export.ExportResult
 import com.artflow.studio.core.export.FitMode
 import com.artflow.studio.core.export.GifEncoder
 import com.artflow.studio.core.export.LayerMaskExport
 import com.artflow.studio.core.export.PdfPageSize
+import com.artflow.studio.core.export.PngCodec
 import com.artflow.studio.core.export.ProcreateWriter
 import com.artflow.studio.core.export.PsdCodec
 import com.artflow.studio.core.export.PsdFolders
@@ -53,6 +55,8 @@ import kotlinx.coroutines.withContext
 import timber.log.Timber
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
+import java.io.OutputStream
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 import javax.inject.Inject
@@ -297,15 +301,14 @@ class ArtworkExporter
                 }
             }
 
-        /**
-         * Exports an animation: GIF, MP4, a zipped PNG sequence, or the current frame as a still.
-         */
+        /** Animation encoders request prepared frames on demand. Multipage PDF still needs the complete page list. */
         suspend fun exportAnimation(
             projectId: Long,
             projectName: String,
             frames: List<PixelBuffer>,
             delaysMs: List<Int>,
             options: ExportOptions,
+            selection: SelectionMask? = null,
         ): Result<ExportResult> =
             withContext(Dispatchers.Default) {
                 try {
@@ -314,8 +317,20 @@ class ArtworkExporter
                             ExportFailure(ExportError.NoFrames.message),
                         )
                     }
+                    // A finite ping-pong clip returns to, and holds, the first frame before stopping.
+                    require(frames.size <= ProjectStorage.MAX_FRAMES * 2 - 1) { "Too many frames to export" }
+                    require(delaysMs.size == frames.size) { "Every animation frame must have a duration" }
+                    val owner = currentCoroutineContext()
+                    val region =
+                        if (options.format.requiresAnimation) {
+                            ExportRegion.resolve(frames.distinct(), selection, options.area, owner::ensureActive)
+                        } else {
+                            null
+                        }
+                    owner.ensureActive()
                     val base = frames.first()
-                    val (targetWidth, targetHeight) = ExportNaming.resolveSize(base.width, base.height, options)
+                    val (targetWidth, targetHeight) =
+                        ExportNaming.resolveSize(region?.width ?: base.width, region?.height ?: base.height, options)
                     if (!com.artflow.studio.core.canvas.CanvasOperations
                             .isSizeSafe(targetWidth, targetHeight)
                     ) {
@@ -324,66 +339,69 @@ class ArtworkExporter
                         )
                     }
 
-                    // A finite ping-pong clip returns to, and holds, the first frame before stopping.
-                    require(frames.size <= ProjectStorage.MAX_FRAMES * 2 - 1) { "Too many frames to export" }
-                    require(delaysMs.size == frames.size) { "Every animation frame must have a duration" }
                     require(targetWidth.toLong() * targetHeight * 4L * frames.size <= Runtime.getRuntime().maxMemory() / 4) {
                         "The animation is too large for this device; reduce the output scale"
                     }
-                    val prepared =
-                        frames.map {
-                            currentCoroutineContext().ensureActive()
-                            prepare(it, targetWidth, targetHeight, options)
-                        }
+                    if (options.format.requiresAnimation) {
+                        AnimationExportMemory.requireFits(frames, targetWidth, targetHeight, options, memoryLimitBytes, region)
+                    }
                     val fileName = ExportNaming.fileName(projectName, options)
 
+                    fun prepared(index: Int): PixelBuffer {
+                        owner.ensureActive()
+                        val cropped =
+                            if (region == null) {
+                                frames[index]
+                            } else {
+                                ExportRegion.apply(frames[index], selection, options.area, region, owner::ensureActive)
+                            }
+                        owner.ensureActive()
+                        val frame = prepare(cropped, targetWidth, targetHeight, options)
+                        owner.ensureActive()
+                        return frame
+                    }
+
                     val file =
-                        if (options.format == ExportFormat.MP4) {
-                            exportMp4(projectId, fileName, prepared, delaysMs, options)
-                        } else {
-                            val bytes =
-                                when (options.format) {
-                                    ExportFormat.GIF -> {
-                                        buildGif(prepared, delaysMs, options)
-                                    }
-
-                                    ExportFormat.APNG -> {
-                                        ApngEncoder.encode(
-                                            prepared.map { BitmapPixelBridge.toPngBytes(flatten(it, options), options.dpi) },
-                                            delaysMs,
-                                            loops = if (options.gifLoop) 0 else 1,
-                                        )
-                                    }
-
-                                    ExportFormat.FRAME_SEQUENCE -> {
-                                        buildFrameSequenceZip(prepared, projectName, options)
-                                    }
-
-                                    ExportFormat.PNG -> {
-                                        BitmapPixelBridge.toPngBytes(flatten(prepared.first(), options), options.dpi, options.outputProfile)
-                                    }
-
-                                    ExportFormat.JPEG -> {
-                                        BitmapPixelBridge.toJpegBytes(
-                                            flatten(prepared.first(), options),
-                                            options.quality,
-                                            options.outputBackground,
-                                            options.dpi,
-                                            options.outputProfile,
-                                        )
-                                    }
-
-                                    ExportFormat.PDF -> {
-                                        buildPdf(prepared, options)
-                                    }
-
-                                    else -> {
-                                        return@withContext Result.failure(
-                                            ExportFailure(ExportError.UnsupportedFormat(options.format).message),
-                                        )
-                                    }
+                        when (options.format) {
+                            ExportFormat.MP4 -> {
+                                exportMp4(projectId, fileName, targetWidth, targetHeight, delaysMs, options, ::prepared)
+                            }
+                            ExportFormat.GIF, ExportFormat.APNG, ExportFormat.FRAME_SEQUENCE -> {
+                                storage.writeExport(projectId, fileName) { output ->
+                                    writeAnimation(
+                                        output,
+                                        projectName,
+                                        targetWidth,
+                                        targetHeight,
+                                        delaysMs,
+                                        options,
+                                        owner::ensureActive,
+                                    ) { index -> flatten(prepared(index), options) }
                                 }
-                            storage.saveExport(projectId, fileName, bytes)
+                            }
+                            ExportFormat.PNG -> {
+                                val bytes = BitmapPixelBridge.toPngBytes(flatten(prepared(0), options), options.dpi, options.outputProfile)
+                                storage.saveExport(projectId, fileName, bytes)
+                            }
+                            ExportFormat.JPEG -> {
+                                val bytes =
+                                    BitmapPixelBridge.toJpegBytes(
+                                        flatten(prepared(0), options),
+                                        options.quality,
+                                        options.outputBackground,
+                                        options.dpi,
+                                        options.outputProfile,
+                                    )
+                                storage.saveExport(projectId, fileName, bytes)
+                            }
+                            ExportFormat.PDF -> {
+                                storage.saveExport(projectId, fileName, buildPdf(frames.indices.map(::prepared), options))
+                            }
+                            else -> {
+                                return@withContext Result.failure(
+                                    ExportFailure(ExportError.UnsupportedFormat(options.format).message),
+                                )
+                            }
                         }
                     val result =
                         ExportResult(
@@ -393,9 +411,16 @@ class ArtworkExporter
                             byteCount = file.length(),
                             width = if (options.format == ExportFormat.MP4) (targetWidth + 1) and -2 else targetWidth,
                             height = if (options.format == ExportFormat.MP4) (targetHeight + 1) and -2 else targetHeight,
-                            frameCount = prepared.size,
+                            frameCount = frames.size,
+                            warning =
+                                if (options.format == ExportFormat.GIF && delaysMs.any { it < GifEncoder.MIN_DELAY_MS }) {
+                                    "This GIF holds each frame for at least ${GifEncoder.MIN_DELAY_MS} ms. " +
+                                        "Choose Animated PNG or MP4 to keep shorter holds."
+                                } else {
+                                    null
+                                },
                         )
-                    Timber.d("Exported ${options.format} (${result.sizeLabel}, ${prepared.size} frames)")
+                    Timber.d("Exported ${options.format} (${result.sizeLabel}, ${frames.size} frames)")
                     Result.success(result)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
@@ -410,10 +435,12 @@ class ArtworkExporter
             projectId: Long,
             projectName: String,
             options: ExportOptions,
+            onSnapshotReady: suspend () -> Unit = {},
         ): Result<ExportResult> =
             withContext(Dispatchers.IO) {
                 try {
                     storage.withPackageSnapshot(projectId) { snapshot ->
+                        onSnapshotReady()
                         val fileName = ExportNaming.fileName(projectName, options)
                         val owner = currentCoroutineContext()
                         val file =
@@ -804,30 +831,53 @@ class ArtworkExporter
             )
         }
 
-        private fun buildGif(
-            frames: List<PixelBuffer>,
+        private fun writeAnimation(
+            output: OutputStream,
+            projectName: String,
+            width: Int,
+            height: Int,
             delaysMs: List<Int>,
             options: ExportOptions,
-        ): ByteArray {
-            val width = frames.first().width
-            val height = frames.first().height
-            val argbFrames =
-                frames.map { frame ->
-                    if (options.flattenOntoBackground) {
-                        flatten(frame, options).pixels
-                    } else {
-                        frame.pixels
+            checkActive: () -> Unit,
+            frameAt: (Int) -> PixelBuffer,
+        ) {
+            when (options.format) {
+                ExportFormat.GIF ->
+                    GifEncoder.write(
+                        output,
+                        width,
+                        height,
+                        delaysMs,
+                        loop = options.gifLoop,
+                        matteColor = options.outputBackground,
+                        keepTransparency = options.keepGifTransparency && !options.flattenOntoBackground,
+                        checkActive = checkActive,
+                    ) { index -> frameAt(index).pixels }
+                ExportFormat.APNG ->
+                    ApngEncoder.write(
+                        output,
+                        width,
+                        height,
+                        delaysMs,
+                        loops = if (options.gifLoop) 0 else 1,
+                        dpi = options.dpi,
+                        profile = options.outputProfile,
+                        checkActive = checkActive,
+                        frameAt = frameAt,
+                    )
+                ExportFormat.FRAME_SEQUENCE ->
+                    ZipOutputStream(output).use { zip ->
+                        val prefix = ExportNaming.sanitize(projectName).ifEmpty { "ArtFlow" }
+                        for (index in delaysMs.indices) {
+                            checkActive()
+                            val number = (index + 1).toString().padStart(4, '0')
+                            zip.putNextEntry(ZipEntry("${prefix}_$number.png"))
+                            PngCodec.write(zip, frameAt(index), options.dpi, options.outputProfile, checkActive)
+                            zip.closeEntry()
+                        }
                     }
-                }
-            return GifEncoder.encode(
-                frames = argbFrames,
-                width = width,
-                height = height,
-                delaysMs = delaysMs,
-                loop = options.gifLoop,
-                matteColor = options.outputBackground,
-                keepTransparency = options.keepGifTransparency && !options.flattenOntoBackground,
-            )
+                else -> error("Unsupported animated image format")
+            }
         }
 
         /** Procreate's Share Layers > PNG files: every layer as its own PNG, plus the composite. */
@@ -854,38 +904,31 @@ class ArtworkExporter
             return out.toByteArray()
         }
 
-        private fun buildFrameSequenceZip(
-            frames: List<PixelBuffer>,
-            projectName: String,
-            options: ExportOptions,
-        ): ByteArray {
-            val out = ByteArrayOutputStream()
-            ZipOutputStream(out).use { zip ->
-                val prefix = ExportNaming.sanitize(projectName).ifEmpty { "ArtFlow" }
-                frames.forEachIndexed { index, frame ->
-                    val entry = ZipEntry("%s_%04d.png".format(prefix, index + 1))
-                    zip.putNextEntry(entry)
-                    zip.write(BitmapPixelBridge.toPngBytes(flatten(frame, options), options.dpi))
-                    zip.closeEntry()
-                }
-            }
-            return out.toByteArray()
-        }
-
         /** The encoder preserves every source pixel and pads odd dimensions instead of shrinking. */
         private suspend fun exportMp4(
             projectId: Long,
             fileName: String,
-            frames: List<PixelBuffer>,
+            width: Int,
+            height: Int,
             delaysMs: List<Int>,
             options: ExportOptions,
+            frameAt: (Int) -> PixelBuffer,
         ): File =
             withContext(Dispatchers.IO) {
                 // Keep ownership inside this dispatcher: cancellation of a handoff must not lose
                 // the temporary path before its cleanup block has been entered.
                 val tempFile = File.createTempFile("artflow-video", ".mp4", context.cacheDir)
                 try {
-                    withContext(Dispatchers.Default) { Mp4Encoder.encode(tempFile, frames, delaysMs, options) }
+                    withContext(Dispatchers.Default) {
+                        Mp4Encoder.encode(
+                            tempFile,
+                            (width + 1) and -2,
+                            (height + 1) and -2,
+                            delaysMs.size,
+                            delaysMs,
+                            options,
+                        ) { frameAt(it) }
+                    }
                     storage.saveExportFromFile(projectId, fileName, tempFile)
                 } finally {
                     tempFile.delete()
@@ -937,10 +980,11 @@ class ArtworkExporter
         // Gallery publishing and sharing
         // -----------------------------------------------------------------------------------------
 
-        /** Publishes only supported image/video formats, removing incomplete MediaStore rows. */
+        /** Hold one descriptor across permission prompts, provider calls and atomic replacements of the export. */
         suspend fun publishToGallery(
             result: ExportResult,
             displayName: String,
+            allow: suspend () -> Boolean = { true },
         ): String? =
             withContext(Dispatchers.IO) {
                 if (!result.format.supportsGallery) return@withContext null
@@ -948,33 +992,26 @@ class ArtworkExporter
                 var inserted: Uri? = null
                 var complete = false
                 try {
-                    val source = storage.exportedFile(result.filePath)
-                    val video = result.format == ExportFormat.MP4
-                    val values =
-                        ContentValues().apply {
-                            put(MediaStore.MediaColumns.DISPLAY_NAME, result.fileName)
-                            put(MediaStore.MediaColumns.MIME_TYPE, result.format.mimeType)
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                                val folder = if (video) Environment.DIRECTORY_MOVIES else Environment.DIRECTORY_PICTURES
-                                put(MediaStore.MediaColumns.RELATIVE_PATH, "$folder/ArtFlow")
-                                put(MediaStore.MediaColumns.IS_PENDING, 1)
+                    val uri =
+                        openExport(result).use { input ->
+                            input.requireAvailable(result)
+                            if (!allow()) return@withContext null
+                            input.requireAvailable(result)
+                            val video = result.format == ExportFormat.MP4
+                            val collection =
+                                if (video) MediaStore.Video.Media.EXTERNAL_CONTENT_URI else MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                            val target =
+                                requireNotNull(resolver.insert(collection, galleryValues(result))) { "Cannot create a gallery item" }
+                            inserted = target
+                            currentCoroutineContext().ensureActive()
+                            requireNotNull(resolver.openOutputStream(target, "w")) { "Cannot open the gallery item" }.use { output ->
+                                input.copyToCancellable(output, result.byteCount)
                             }
+                            target
                         }
-                    val collection =
-                        if (video) {
-                            MediaStore.Video.Media.EXTERNAL_CONTENT_URI
-                        } else {
-                            MediaStore.Images.Media.EXTERNAL_CONTENT_URI
-                        }
-                    val uri = requireNotNull(resolver.insert(collection, values)) { "Cannot create a gallery item" }
-                    inserted = uri
-                    requireNotNull(resolver.openOutputStream(uri, "w")) { "Cannot open the gallery item" }.use { output ->
-                        source.inputStream().use { input -> input.copyToCancellable(output) }
-                    }
                     currentCoroutineContext().ensureActive()
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                        values.clear()
-                        values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                        val values = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
                         check(resolver.update(uri, values, null, null) == 1) { "Cannot finish the gallery item" }
                     }
                     complete = true
@@ -1002,15 +1039,45 @@ class ArtworkExporter
                 }
             }
 
-        /** Copies in bounded chunks, checking for cancellation between them so a cancelled share stops writing at once. */
-        private suspend fun java.io.InputStream.copyToCancellable(output: java.io.OutputStream) {
+        private fun galleryValues(result: ExportResult): ContentValues =
+            ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, result.fileName)
+                put(MediaStore.MediaColumns.MIME_TYPE, result.format.mimeType)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val folder = if (result.format == ExportFormat.MP4) Environment.DIRECTORY_MOVIES else Environment.DIRECTORY_PICTURES
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, "$folder/ArtFlow")
+                    put(MediaStore.MediaColumns.IS_PENDING, 1)
+                }
+            }
+
+        private fun openExport(result: ExportResult): FileInputStream {
+            val file = storage.exportedFile(result.filePath)
+            require(file.name == result.fileName && result.byteCount > 0) { "The exported file is no longer available" }
+            return file.inputStream()
+        }
+
+        private suspend fun FileInputStream.requireAvailable(result: ExportResult) {
+            currentCoroutineContext().ensureActive()
+            require(channel.size() == result.byteCount) { "The exported file changed. Export it again." }
+        }
+
+        /** A truncated source must never be reported as saved or published as a complete MediaStore row. */
+        private suspend fun FileInputStream.copyToCancellable(
+            output: OutputStream,
+            expected: Long,
+        ) {
             val buffer = ByteArray(COPY_CHUNK_BYTES)
+            var copied = 0L
             while (true) {
                 currentCoroutineContext().ensureActive()
                 val read = read(buffer)
                 if (read < 0) break
+                copied += read
+                check(copied <= expected) { "The exported file changed during the copy" }
                 output.write(buffer, 0, read)
             }
+            check(copied == expected) { "The exported file changed during the copy" }
+            output.flush()
         }
 
         private fun galleryFailure(error: Exception): String? {
@@ -1018,18 +1085,28 @@ class ArtworkExporter
             return null
         }
 
-        /** Copies an existing export into the exact destination granted by the system picker. */
+        /** Ask for a destination only once the selected export is open. A cancelled picker writes nothing. */
         suspend fun writeToDocument(
-            filePath: String,
-            destination: Uri,
-        ) = withContext(Dispatchers.IO) {
-            require(destination.scheme == "content") { "Choose a document destination" }
-            val source = storage.exportedFile(filePath)
-            requireNotNull(context.contentResolver.openOutputStream(destination, "wt")) { "Cannot open the chosen file" }.use { output ->
-                source.inputStream().use { input -> input.copyToCancellable(output) }
-                output.flush()
+            result: ExportResult,
+            chooseDestination: suspend () -> Uri?,
+        ): Boolean =
+            withContext(Dispatchers.IO) {
+                openExport(result).use { input ->
+                    input.requireAvailable(result)
+                    val destination = chooseDestination() ?: return@withContext false
+                    require(destination.scheme == "content") { "Choose a document destination" }
+                    if (destination.authority?.substringAfterLast('@') == "${context.packageName}.fileprovider") {
+                        // A provider must not truncate the very file we have open for reading.
+                        val target = File(context.filesDir, requireNotNull(destination.path)).canonicalFile
+                        require(target != File(result.filePath).canonicalFile) { "Choose a different destination" }
+                    }
+                    input.requireAvailable(result)
+                    requireNotNull(context.contentResolver.openOutputStream(destination, "wt")) { "Cannot open the chosen file" }.use {
+                        input.copyToCancellable(it, result.byteCount)
+                    }
+                    true
+                }
             }
-        }
 
         /**
          * Shares or opens a copy owned by this request, without blocking the UI while copying videos.

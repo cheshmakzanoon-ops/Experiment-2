@@ -5,6 +5,7 @@ import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.artflow.studio.core.canvas.CanvasOperations
+import com.artflow.studio.core.color.ColorProfile
 import com.artflow.studio.core.color.Palette
 import com.artflow.studio.core.gallery.GalleryOrder
 import com.artflow.studio.core.gallery.GalleryShareRequests
@@ -12,6 +13,7 @@ import com.artflow.studio.data.export.PendingImports
 import com.artflow.studio.data.local.ProjectStorage
 import com.artflow.studio.data.local.ShareExportFiles
 import com.artflow.studio.data.local.SharedCopyCleanupResult
+import com.artflow.studio.data.repository.canvas.CanvasRasterBudget
 import com.artflow.studio.domain.model.Project
 import com.artflow.studio.domain.model.settings.AccentChoice
 import com.artflow.studio.domain.model.settings.AppSettings
@@ -23,6 +25,7 @@ import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -42,11 +45,26 @@ sealed class MainUiState {
     data class Success(
         val projects: List<Project>,
         val storageBytes: Long,
+        /** Move destinations include stacks whose members do not match the current search. */
+        val stackNames: List<String>,
     ) : MainUiState()
 
     data class Error(
         val message: String,
     ) : MainUiState()
+}
+
+/** A committed ID belongs to the current gallery until its resumed screen opens it. */
+internal sealed interface ArtworkCreation {
+    data object Idle : ArtworkCreation
+
+    data object Saving : ArtworkCreation
+
+    data object Failed : ArtworkCreation
+
+    data class Created(
+        val id: Long,
+    ) : ArtworkCreation
 }
 
 /**
@@ -57,14 +75,24 @@ sealed class MainUiState {
  */
 @HiltViewModel
 class MainViewModel
-    @Inject
-    constructor(
+    internal constructor(
         private val projectRepository: ProjectRepository,
         private val settingsRepository: SettingsRepository,
         private val storage: ProjectStorage,
+        internal val canvasBudget: CanvasRasterBudget,
     ) : ViewModel() {
+        @Inject
+        constructor(
+            projectRepository: ProjectRepository,
+            settingsRepository: SettingsRepository,
+            storage: ProjectStorage,
+        ) : this(projectRepository, settingsRepository, storage, CanvasRasterBudget())
+
         private val _uiState = MutableStateFlow<MainUiState>(MainUiState.Loading)
         val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
+
+        private val creationState = MutableStateFlow<ArtworkCreation>(ArtworkCreation.Idle)
+        internal val creation: StateFlow<ArtworkCreation> = creationState.asStateFlow()
 
         private val _settings = MutableStateFlow(AppSettings())
         val settings: StateFlow<AppSettings> = _settings.asStateFlow()
@@ -85,42 +113,65 @@ class MainViewModel
         val messageFlow: Flow<String> = messages.receiveAsFlow()
 
         internal val galleryShares = GalleryShareRequests()
+        internal val importedArtworks = GalleryImportQueue()
 
         private var allProjects: List<Project> = emptyList()
+        private var stackNames: List<String> = emptyList()
         private var storageBytes = 0L
         private var projectsLoaded = false
+        private var settingsObserver: Job? = null
+        private var projectsObserver: Job? = null
         private val galleryErrors =
             CoroutineExceptionHandler { _, error ->
                 Timber.e(error, "Gallery operation failed")
                 messages.trySend(error.message ?: "The operation could not be completed")
-                if (_uiState.value is MainUiState.Loading) _uiState.value = MainUiState.Error("Could not load the gallery")
             }
 
         init {
-            viewModelScope.launch(galleryErrors) {
-                settingsRepository.settings.collect { stored ->
-                    if (stored.paletteRecoveryRequired && !_settings.value.paletteRecoveryRequired) {
-                        messages.trySend(
-                            "Saved palettes need recovery. Your artwork is available; open Settings to preserve the palette data.",
-                        )
+            observeGallery()
+        }
+
+        internal fun retryGallery() {
+            if (_uiState.value is MainUiState.Error) observeGallery()
+        }
+
+        private fun observeGallery() {
+            settingsObserver?.cancel()
+            projectsObserver?.cancel()
+            projectsLoaded = false
+            _uiState.value = MainUiState.Loading
+            val loadErrors =
+                CoroutineExceptionHandler { _, error ->
+                    Timber.e(error, "Could not load the gallery")
+                    _uiState.value = MainUiState.Error("Could not load the gallery")
+                }
+            settingsObserver =
+                viewModelScope.launch(loadErrors) {
+                    settingsRepository.settings.collect { stored ->
+                        if (stored.paletteRecoveryRequired && !_settings.value.paletteRecoveryRequired) {
+                            messages.trySend(
+                                "Saved palettes need recovery. Your artwork is available; open Settings to preserve the palette data.",
+                            )
+                        }
+                        _settings.value = stored
+                        _settingsLoaded.value = true
+                        publish()
                     }
-                    _settings.value = stored
-                    _settingsLoaded.value = true
-                    publish()
                 }
-            }
-            viewModelScope.launch(galleryErrors) {
-                projectRepository.getAllProjects().collect { projects ->
-                    allProjects = projects
-                    storageBytes = withContext(Dispatchers.IO) { storage.totalStorageBytes() }
-                    projectsLoaded = true
-                    publish()
+            projectsObserver =
+                viewModelScope.launch(loadErrors) {
+                    projectRepository.getAllProjects().collect { projects ->
+                        allProjects = projects
+                        stackNames = projects.mapNotNull(Project::stack).distinct().sorted()
+                        storageBytes = withContext(Dispatchers.IO) { storage.totalStorageBytes() }
+                        projectsLoaded = true
+                        publish()
+                    }
                 }
-            }
         }
 
         private fun publish() {
-            if (!projectsLoaded || !_settingsLoaded.value) return
+            if (!projectsLoaded || !_settingsLoaded.value || _uiState.value is MainUiState.Error) return
             val settings = _settings.value
             val query = _query.value.trim()
             val filtered =
@@ -129,7 +180,7 @@ class MainViewModel
                 } else {
                     allProjects.filter { it.name.contains(query, ignoreCase = true) }
                 }
-            _uiState.value = MainUiState.Success(sortProjects(filtered, settings), storageBytes)
+            _uiState.value = MainUiState.Success(sortProjects(filtered, settings), storageBytes, stackNames)
         }
 
         private fun sortProjects(
@@ -186,28 +237,39 @@ class MainViewModel
             publish()
         }
 
-        fun createProject(
+        internal fun createProject(
             name: String,
             preset: CanvasOperations.Preset?,
             width: Int,
             height: Int,
             dpi: Int,
-            onCreated: (Long) -> Unit,
+            wideColor: Boolean,
+            stack: String?,
         ) {
+            val state = creationState.value
+            if (state != ArtworkCreation.Idle && state != ArtworkCreation.Failed) return
+            if (!creationState.compareAndSet(state, ArtworkCreation.Saving)) return
             viewModelScope.launch(galleryErrors) {
                 try {
-                    val id = createProjectRecord(name, preset, width, height, dpi)
-                    onCreated(id)
+                    val id = createProjectRecord(name.trim(), preset, width, height, dpi, stack)
+                    if (wideColor) PendingImports.putProfile(id, ColorProfile.DISPLAY_P3)
+                    creationState.value = ArtworkCreation.Created(id)
+                    // Preference persistence is independent. Its failure must not turn a committed
+                    // artwork into an apparent failure that the artist would submit a second time.
+                    preset?.let { setDefaultPreset(it.name) }
                 } catch (cancelled: CancellationException) {
+                    creationState.compareAndSet(ArtworkCreation.Saving, ArtworkCreation.Idle)
                     throw cancelled
                 } catch (error: Exception) {
-                    // Saving touches Room, file storage and serialization; let programming errors
-                    // (Error subclasses) crash loudly instead of being swallowed into a snackbar.
                     Timber.e(error, "Could not create project")
-                    messages.send(error.message ?: "Could not create the project")
+                    creationState.compareAndSet(ArtworkCreation.Saving, ArtworkCreation.Failed)
                 }
             }
         }
+
+        /** Ignore stale dismiss callbacks while saving, and deliver each successful creation only once. */
+        internal fun finishCreation(state: ArtworkCreation): Boolean =
+            state != ArtworkCreation.Saving && creationState.compareAndSet(state, ArtworkCreation.Idle)
 
         /** Creates an import destination in the caller's job so failures and cancellation retain resource ownership. */
         suspend fun createImportedProject(
@@ -215,7 +277,7 @@ class MainViewModel
             width: Int,
             height: Int,
             dpi: Int,
-        ): Long = createProjectRecord(name, null, width, height, dpi)
+        ): Long = createProjectRecord(name, null, width, height, dpi, null)
 
         private suspend fun createProjectRecord(
             name: String,
@@ -223,6 +285,7 @@ class MainViewModel
             width: Int,
             height: Int,
             dpi: Int,
+            stack: String?,
         ): Long {
             val now = System.currentTimeMillis()
             val project =
@@ -235,20 +298,23 @@ class MainViewModel
                     dpi = preset?.dpi ?: dpi,
                     createdAt = now,
                     modifiedAt = now,
+                    stack = stack,
                 )
             require(CanvasOperations.isSizeSafe(project.width, project.height)) { "This canvas is too large" }
             require(project.dpi in CanvasOperations.MIN_DPI..CanvasOperations.MAX_DPI) { "Invalid canvas DPI" }
-            val id = projectRepository.saveProject(project)
-            preset?.let { settingsRepository.setDefaultPreset(it.name) }
-            return id
+            require(canvasBudget.allowsCanvas(project.width, project.height)) {
+                "This canvas needs more memory than this device provides. Choose smaller dimensions."
+            }
+            return projectRepository.saveProject(project)
         }
 
         fun rename(
             project: Project,
             name: String,
         ) {
+            if (name.isBlank()) return
             viewModelScope.launch(galleryErrors) {
-                projectRepository.renameProject(project.id, name, System.currentTimeMillis())
+                projectRepository.renameProject(project.id, name.trim(), System.currentTimeMillis())
             }
         }
 
@@ -275,13 +341,22 @@ class MainViewModel
             return ShareExportFiles.copy(paths.second, "$name.png", paths.first)
         }
 
-        /** Puts an artwork in a gallery stack; a blank name returns it to the main gallery. */
+        /** Only an explicit removal can return an artwork to the main gallery. */
         fun moveToStack(
             projectId: Long,
             stack: String?,
+        ) = moveToStack(listOf(projectId), stack)
+
+        internal fun moveToStack(
+            projectIds: List<Long>,
+            stack: String?,
         ) {
-            val name = stack?.let(::cleanStackName)
-            viewModelScope.launch(galleryErrors) { projectRepository.setStack(listOf(projectId), name) }
+            val name = if (stack == null) null else cleanStackName(stack) ?: return
+            viewModelScope.launch(galleryErrors) {
+                // A drag onto another artwork moves both in one statement. Very large selections
+                // must stay below the SQLite parameter limit on Android 8 (including the name).
+                projectIds.chunked(MAX_STACK_BATCH).forEach { ids -> projectRepository.setStack(ids, name) }
+            }
         }
 
         fun toggleFavorite(project: Project) {
@@ -337,6 +412,7 @@ class MainViewModel
                 .launch(galleryErrors) {
                     deletion.complete {
                         projectRepository.deleteProjectById(project.id)
+                        importedArtworks.remove(project.id)
                         PendingImports.discardProject(project.id)
                         withContext(Dispatchers.IO) { storage.deleteProjectFiles(project.id) }
                     }
@@ -546,7 +622,8 @@ class MainViewModel
         }
     }
 
-private const val MAX_STACK_NAME = 60
+internal const val MAX_STACK_NAME = 60
+private const val MAX_STACK_BATCH = 998
 
 /** A stack name as stored: trimmed and cut short, or null when nothing usable is left. */
 private fun cleanStackName(raw: String): String? = raw.trim().take(MAX_STACK_NAME).takeIf { it.isNotEmpty() && it.none(Char::isISOControl) }

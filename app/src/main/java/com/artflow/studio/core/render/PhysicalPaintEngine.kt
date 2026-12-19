@@ -27,9 +27,16 @@ import kotlin.math.sqrt
 class PhysicalPaintPlane(
     val width: Int,
     val height: Int,
+    private val maxTiles: Int,
 ) {
+    constructor(width: Int, height: Int) : this(width, height, MAX_TILES)
+
+    internal class TileLimitException :
+        IllegalArgumentException("Physical paint exceeds the available memory. Reduce the canvas size or remove layers.")
+
     init {
         require(width > 0 && height > 0) { "PhysicalPaintPlane dimensions must be positive" }
+        require(maxTiles >= 0) { "Physical paint tile limit must be non-negative" }
     }
 
     internal class Tile {
@@ -48,17 +55,24 @@ class PhysicalPaintPlane(
         }
     }
 
-    /** Visits each in-bounds cell of the tile at [key]: its index in the tile's arrays and its plane coordinates. */
+    /** Visits in-bounds cells of the tile at [key], optionally clipped to a smaller document rectangle. */
     private inline fun forEachCell(
         key: Long,
+        left: Int = 0,
+        top: Int = 0,
+        right: Int = width,
+        bottom: Int = height,
         visit: (index: Int, x: Int, y: Int) -> Unit,
     ) {
         val originX = (key ushr 32).toInt() * TILE_SIZE
         val originY = (key and 0xFFFFFFFFL).toInt() * TILE_SIZE
-        val columns = min(TILE_SIZE, width - originX)
-        val rows = min(TILE_SIZE, height - originY)
-        for (ly in 0 until rows) {
-            for (lx in 0 until columns) visit(ly * TILE_SIZE + lx, originX + lx, originY + ly)
+        val startX = max(0, left - originX)
+        val startY = max(0, top - originY)
+        val endX = min(TILE_SIZE, right - originX)
+        val endY = min(TILE_SIZE, bottom - originY)
+        if (startX >= endX || startY >= endY) return
+        for (ly in startY until endY) {
+            for (lx in startX until endX) visit(ly * TILE_SIZE + lx, originX + lx, originY + ly)
         }
     }
 
@@ -67,6 +81,7 @@ class PhysicalPaintPlane(
         packed: PixelBuffer,
         tx: Int,
         ty: Int,
+        maxTiles: Int,
     ) {
         var tile: Tile? = null
         forEachCell(tileKey(tx, ty)) { i, x, y ->
@@ -78,7 +93,11 @@ class PhysicalPaintPlane(
             // Resampling noise around flat relief (one level either side) is flat, not a ridge.
             val height = if (kotlin.math.abs(relief) <= ZERO_RELIEF_BAND) 0f else relief
             if (wet >= HALF_LEVEL || height != 0f || pigment >= HALF_LEVEL) {
-                val target = tile ?: obtainTile(tx, ty).also { tile = it }
+                val target =
+                    tile ?: run {
+                        require(tiles.size < maxTiles) { "Physical paint exceeds the available memory. Reduce the canvas size." }
+                        obtainTile(tx, ty).also { tile = it }
+                    }
                 target.wetness[i] = wet.coerceIn(0f, 1f)
                 target.impastoHeight[i] = height.coerceIn(-1f, 1f)
                 target.pigmentLoad[i] = pigment.coerceIn(0f, 1f)
@@ -300,9 +319,15 @@ class PhysicalPaintPlane(
         newHeight: Int,
     ): PhysicalPaintPlane {
         val out = PhysicalPaintPlane(newWidth, newHeight)
+        val x0 = max(0, left)
+        val y0 = max(0, top)
+        val x1 = min(width.toLong(), left.toLong() + newWidth).toInt()
+        val y1 = min(height.toLong(), top.toLong() + newHeight).toInt()
+        if (x0 >= x1 || y0 >= y1) return out
+        // A small preview may touch only a few cells of a large painted document.
         for ((key, tile) in tiles) {
-            forEachCell(key) { i, x, y ->
-                if (x in left until left + newWidth && y in top until top + newHeight && tile.hasStateAt(i)) {
+            forEachCell(key, x0, y0, x1, y1) { i, x, y ->
+                if (tile.hasStateAt(i)) {
                     out.setCell(x - left, y - top, tile.wetness[i], tile.impastoHeight[i], tile.pigmentLoad[i])
                 }
             }
@@ -329,8 +354,11 @@ class PhysicalPaintPlane(
         }
     }
 
-    fun copy(): PhysicalPaintPlane {
-        val clone = PhysicalPaintPlane(width, height)
+    fun copy(): PhysicalPaintPlane = copy(MAX_TILES)
+
+    internal fun copy(maxTiles: Int): PhysicalPaintPlane {
+        if (tiles.size > maxTiles) throw TileLimitException()
+        val clone = PhysicalPaintPlane(width, height, maxTiles)
         for ((key, tile) in tiles) {
             val copyTile = Tile()
             tile.wetness.copyInto(copyTile.wetness)
@@ -347,7 +375,11 @@ class PhysicalPaintPlane(
     internal fun obtainTile(
         tx: Int,
         ty: Int,
-    ): Tile = tiles.getOrPut(tileKey(tx, ty)) { Tile() }
+    ): Tile =
+        tiles.getOrPut(tileKey(tx, ty)) {
+            if (tiles.size >= maxTiles) throw TileLimitException()
+            Tile()
+        }
 
     /** Compact GZIP-compressed sparse binary encoding for `.artflow` v8 persistence. */
     fun encodeBinary(): ByteArray {
@@ -413,12 +445,15 @@ class PhysicalPaintPlane(
          * a moved or scaled layer fades rather than gaining paint, and only tiles that still carry
          * state are allocated.
          */
-        fun fromPackedPixels(packed: PixelBuffer): PhysicalPaintPlane {
+        fun fromPackedPixels(
+            packed: PixelBuffer,
+            maxTiles: Int = MAX_TILES,
+        ): PhysicalPaintPlane {
             val plane = PhysicalPaintPlane(packed.width, packed.height)
             val tilesX = (packed.width + TILE_SIZE - 1) / TILE_SIZE
             val tilesY = (packed.height + TILE_SIZE - 1) / TILE_SIZE
             for (ty in 0 until tilesY) {
-                for (tx in 0 until tilesX) plane.absorbPackedTile(packed, tx, ty)
+                for (tx in 0 until tilesX) plane.absorbPackedTile(packed, tx, ty, maxTiles)
             }
             return plane
         }
@@ -433,23 +468,51 @@ class PhysicalPaintPlane(
             y: Int,
         ): Int = (y % TILE_SIZE) * TILE_SIZE + (x % TILE_SIZE)
 
-        fun decodeBinary(bytes: ByteArray): PhysicalPaintPlane {
+        /** Check a packaged plane against its document before publishing the import, without allocating any tiles. */
+        internal fun requireMatchingDimensions(
+            bytes: ByteArray,
+            width: Int,
+            height: Int,
+        ) {
+            DataInputStream(GZIPInputStream(ByteArrayInputStream(bytes))).use { it.readDimensions(width, height) }
+        }
+
+        private fun DataInputStream.readDimensions(
+            expectedWidth: Int?,
+            expectedHeight: Int?,
+        ): Pair<Int, Int> {
+            require(readInt() == BINARY_MAGIC) { "Invalid physical paint plane header" }
+            require(readInt() == BINARY_VERSION) { "Unsupported physical paint plane version" }
+            val width = readInt()
+            val height = readInt()
+            require(width in 1..8192 && height in 1..8192) { "Invalid physical paint dimensions" }
+            require(width == (expectedWidth ?: width) && height == (expectedHeight ?: height)) {
+                "Physical paint dimensions do not match the artwork. Try another saved copy."
+            }
+            return width to height
+        }
+
+        fun decodeBinary(
+            bytes: ByteArray,
+            expectedWidth: Int? = null,
+            expectedHeight: Int? = null,
+            maxTiles: Int = MAX_TILES,
+        ): PhysicalPaintPlane {
             GZIPInputStream(ByteArrayInputStream(bytes)).use { gzip ->
                 DataInputStream(gzip).use { data ->
-                    require(data.readInt() == BINARY_MAGIC) { "Invalid physical paint plane header" }
-                    require(data.readInt() == BINARY_VERSION) { "Unsupported physical paint plane version" }
-                    val width = data.readInt()
-                    val height = data.readInt()
+                    val (width, height) = data.readDimensions(expectedWidth, expectedHeight)
                     val tileCount = data.readInt()
-                    require(width in 1..8192 && height in 1..8192) { "Invalid physical paint dimensions" }
-                    require(tileCount in 0..MAX_TILES) { "Physical paint tile count exceeds budget" }
+                    val columns = (width + TILE_SIZE - 1) / TILE_SIZE
+                    val rows = (height + TILE_SIZE - 1) / TILE_SIZE
+                    require(tileCount in 0..minOf(maxTiles, MAX_TILES, columns * rows)) { "Physical paint tile count exceeds budget" }
                     val plane = PhysicalPaintPlane(width, height)
                     repeat(tileCount) {
                         val tx = data.readInt()
                         val ty = data.readInt()
-                        require(tx in 0 until (width + TILE_SIZE - 1) / TILE_SIZE && ty in 0 until (height + TILE_SIZE - 1) / TILE_SIZE) {
+                        require(tx in 0 until columns && ty in 0 until rows) {
                             "Physical paint tile lies outside the plane"
                         }
+                        require(tileKey(tx, ty) !in plane.tiles) { "Duplicate physical paint tile" }
                         val tile = plane.obtainTile(tx, ty)
                         for (i in 0 until TILE_PIXELS) {
                             tile.wetness[i] = data.readUnsignedByte() / 255f
@@ -457,6 +520,7 @@ class PhysicalPaintPlane(
                             tile.pigmentLoad[i] = data.readUnsignedByte() / 255f
                         }
                     }
+                    require(data.read() == -1) { "Unexpected trailing physical paint data" }
                     return plane
                 }
             }
@@ -712,12 +776,51 @@ object PhysicalPaintEngine {
         val hz = (lz + 1f) / hLen
         val params =
             RakingLightParams(lx, ly, lz, hx, hy, hz, impastoDepth.coerceIn(0f, 1f) * 3.2f, gloss.coerceIn(0f, 1f) * 0.38f)
+        shadeRakingTiles(colorBuffer, plane, w, h, params)
+    }
+
+    /** The central difference reaches one pixel past each occupied tile, even into an empty one. */
+    private fun shadeRakingTiles(
+        colorBuffer: PixelBuffer,
+        plane: PhysicalPaintPlane,
+        width: Int,
+        height: Int,
+        params: RakingLightParams,
+    ) {
+        if (width < 3 || height < 3) return
+        val side = PhysicalPaintPlane.TILE_SIZE
+        val columns = (width + side - 1) / side
+        val rows = (height + side - 1) / side
+        val occupied = BooleanArray(columns * rows)
         for ((tx, ty) in plane.allocatedTileCoords()) {
-            val x0 = max(1, tx * PhysicalPaintPlane.TILE_SIZE)
-            val y0 = max(1, ty * PhysicalPaintPlane.TILE_SIZE)
-            val x1 = min(w - 2, (tx + 1) * PhysicalPaintPlane.TILE_SIZE - 1)
-            val y1 = min(h - 2, (ty + 1) * PhysicalPaintPlane.TILE_SIZE - 1)
-            shadeRakingTile(colorBuffer, plane, x0, y0, x1, y1, params)
+            if (tx in 0 until columns && ty in 0 until rows) occupied[ty * columns + tx] = true
+        }
+        // A tile containing only the outermost row or column contributes to neighboring normals
+        // but has no interior pixels of its own to shade.
+        for (ty in 0..(height - 2) / side) {
+            for (tx in 0..(width - 2) / side) {
+                val index = ty * columns + tx
+                val x0 = max(1, tx * side)
+                val x1 = min(width - 2, (tx + 1) * side - 1)
+                var y0 = max(1, ty * side)
+                var y1 = min(height - 2, (ty + 1) * side - 1)
+                if (occupied[index]) {
+                    shadeRakingTile(colorBuffer, plane, x0, y0, x1, y1, params)
+                    continue
+                }
+                // Shade just the exposed strips. The horizontal strips own the corners so a
+                // pixel influenced by both adjoining ridges receives the combined normal once.
+                if (ty > 0 && occupied[index - columns]) {
+                    shadeRakingTile(colorBuffer, plane, x0, y0, x1, y0, params)
+                    y0++
+                }
+                if (ty + 1 < rows && occupied[index + columns]) {
+                    shadeRakingTile(colorBuffer, plane, x0, y1, x1, y1, params)
+                    y1--
+                }
+                if (tx > 0 && occupied[index - 1]) shadeRakingTile(colorBuffer, plane, x0, y0, x0, y1, params)
+                if (tx + 1 < columns && occupied[index + 1]) shadeRakingTile(colorBuffer, plane, x1, y0, x1, y1, params)
+            }
         }
     }
 

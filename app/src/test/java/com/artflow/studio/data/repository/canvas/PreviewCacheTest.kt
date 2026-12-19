@@ -9,6 +9,7 @@ import com.artflow.studio.domain.model.brush.DualBrush
 import com.artflow.studio.domain.model.brush.PressureMapping
 import com.artflow.studio.domain.model.brush.Stroke
 import com.artflow.studio.domain.model.brush.StrokePoint
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -92,6 +93,39 @@ class PreviewCacheTest {
         assertNull(frame(cache, "doc", emptyList(), PreviewCache.Damage.NONE, raster = 2).dirty)
         assertNull("Unknown damage forces a full composite", frame(cache, "doc", emptyList(), null, raster = 2).dirty)
     }
+
+    @Test
+    fun cancelledDamageCannotBeMistakenForAnUnchangedFrame() =
+        runBlocking {
+            val cache = PreviewCache()
+            frame(cache, "doc", emptyList())
+            val damage = PreviewCache.Damage.NONE.plus(IntBounds(1, 1, 8, 8), 1L)
+            val failed =
+                runCatching {
+                    cache.frame(key("doc"), damage, emptyList(), 200, 100) { area ->
+                        assertEquals(damage.region, area)
+                        throw CancellationException("Render was interrupted")
+                    }
+                }
+            assertTrue(failed.exceptionOrNull() is CancellationException)
+            val retry =
+                cache.frame(key("doc"), PreviewCache.Damage.NONE, emptyList(), 200, 100) { area ->
+                    assertNull(area)
+                    PixelBuffer.filled(200, 100, -1)
+                }
+            assertNull(retry.dirty)
+            assertEquals(-1, retry.buffer.getUnchecked(2, 2))
+        }
+
+    @Test
+    fun failedReplacementCannotAssociateOldPixelsWithAnotherArtwork() =
+        runBlocking {
+            val cache = PreviewCache()
+            frame(cache, "first", emptyList())
+            val failed = runCatching { cache.frame(key("second"), null, emptyList(), 200, 100) { error("Failed") } }
+            assertTrue(failed.isFailure)
+            assertNull(frame(cache, "second", emptyList()).dirty)
+        }
 
     @Test
     fun pressureGrainOnEitherBrushRecompositesEarlierPixelsWhenAStrokeGrows() =

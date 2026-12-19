@@ -288,6 +288,14 @@ private class ShapeEdit(
     val mark: Long,
 )
 
+/** A stroke can reach the memory limit at lift, after its preview was accepted. */
+internal fun CanvasRepository.commitStrokeOrError(strokeId: Long): String? {
+    val before = historyMark
+    endStroke(strokeId)
+    if (historyMark != before) return null
+    return editRejectionReason ?: "The stroke could not be applied to this layer"
+}
+
 /**
  * The drawing surface.
  *
@@ -1710,8 +1718,12 @@ class ArtFlowCanvasView
             val context = previewEditContext()
             if (strokePreviewContext == context) canvasRepository.cancelStroke(currentStrokeId)
             drawing = false
+            restoreOriginalShape(context)
+        }
+
+        private fun restoreOriginalShape(context: PreviewEditContext) {
             // Node editing temporarily undoes the original shape; restore only that untouched
-            // history position, never a different action that happened while the preview failed.
+            // history position, never a different action that happened during the drag.
             val original = shapeRollback
             if (original != null &&
                 original.context == context &&
@@ -2719,15 +2731,19 @@ class ArtFlowCanvasView
             } else {
                 splineInterpolator.reset()
             }
-            val markBefore = canvasRepository.historyMark
             val paintedText = activeLayerHasText()
-            canvasRepository.endStroke(currentStrokeId)
+            val failure = canvasRepository.commitStrokeOrError(currentStrokeId)
+            if (failure != null) {
+                forcePreviewRefresh()
+                onStatusMessage?.invoke(failure)
+                return
+            }
             // The first paint on editable text rasterises it: the glyphs stay, the text does not. Say so once.
             if (paintedText && !activeLayerHasText()) {
                 onStatusMessage?.invoke("Painting rasterised this text: it stays visible but can no longer be edited as text")
             }
             val shape = quickShapeShown?.takeIf { quickShapeApplied && it.nodes.isNotEmpty() }
-            if (shape != null && canvasRepository.historyMark != markBefore) {
+            if (shape != null) {
                 shapeEdit = ShapeEdit(shape, quickShapePressure, quickShapeTool, activeLayerId, canvasRepository.historyMark)
                 editingShape = false
                 reportShapeEdit()
@@ -2805,8 +2821,9 @@ class ArtFlowCanvasView
             if (shapeStrokeOpen) {
                 canvasRepository.cancelStroke(currentStrokeId)
             } else {
-                if (!edit.isLatest() || !canvasRepository.undo()) {
+                if (!edit.isLatest() || !canvasRepository.undoForShapeEdit()) {
                     draggedNode = -1
+                    onStatusMessage?.invoke("The shape can no longer be adjusted. The original stroke is unchanged.")
                     return dismissShapeEdit()
                 }
                 shapeRollback = ShapeRollback(previewEditContext(), canvasRepository.historyMark)
@@ -2815,11 +2832,8 @@ class ArtFlowCanvasView
             shapeEdit = ShapeEdit(moved, edit.pressure, edit.tool, edit.layerId, edit.mark)
             shapeStrokeOpen = drawShape(moved, edit.pressure, edit.tool)
             if (!shapeStrokeOpen) {
-                // The layer can no longer take the stroke: put the original back.
-                canvasRepository.redo()
-                shapeRollback = null
                 draggedNode = -1
-                dismissShapeEdit()
+                return restoreOriginalShape(previewEditContext())
             }
             reportShapeEdit()
             reportHistory()
@@ -2843,9 +2857,15 @@ class ArtFlowCanvasView
             draggedNode = -1
             if (!shapeStrokeOpen) return
             shapeStrokeOpen = false
-            shapeRollback = null
             drawing = false
-            canvasRepository.endStroke(currentStrokeId)
+            val failure = canvasRepository.commitStrokeOrError(currentStrokeId)
+            if (failure != null) {
+                restoreOriginalShape(previewEditContext())
+                forcePreviewRefresh()
+                onStatusMessage?.invoke(failure)
+                return
+            }
+            shapeRollback = null
             shapeEdit = shapeEdit?.let { ShapeEdit(it.shape, it.pressure, it.tool, it.layerId, canvasRepository.historyMark) }
             onionDirty = true
             reportHistory()

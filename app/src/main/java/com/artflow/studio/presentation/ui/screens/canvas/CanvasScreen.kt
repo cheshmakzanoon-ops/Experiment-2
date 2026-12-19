@@ -23,6 +23,7 @@ import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -222,6 +223,8 @@ fun CanvasScreen(
     val selectionCount by viewModel.selectionCount.collectAsState()
     val dirty by viewModel.dirty.collectAsState()
     val saving by viewModel.saving.collectAsState()
+    val resolvingRecovery by viewModel.resolvingRecovery.collectAsState()
+    val recoveryFailure by viewModel.recoveryFailure.collectAsState()
     val viewScale by viewModel.viewScale.collectAsState()
     val viewRotation by viewModel.viewRotation.collectAsState()
     val viewOffsetX by viewModel.viewOffsetX.collectAsState()
@@ -248,9 +251,9 @@ fun CanvasScreen(
     var dragPreview by remember { mutableStateOf<DragPreview?>(null) }
     var previewBytes by remember { mutableStateOf<ByteArray?>(null) }
     var featherRadius by remember { mutableStateOf(8) }
-    var showRecoveryDialog by remember { mutableStateOf(false) }
+    var showRecoveryDialog by remember(projectId) { mutableStateOf(false) }
     var showBrushEditor by remember { mutableStateOf(false) }
-    var showExitConfirm by remember { mutableStateOf(false) }
+    var showExitConfirm by remember(projectId) { mutableStateOf(false) }
     var focusMode by rememberSaveable(projectId) { mutableStateOf(false) }
     var toolsExpanded by rememberSaveable(projectId) { mutableStateOf(false) }
     var openMenu by remember { mutableStateOf<StudioButton?>(null) }
@@ -327,7 +330,7 @@ fun CanvasScreen(
             }
         }
     }
-    // The reference image is remembered per artwork; the picker grants lasting read access.
+    // The reference image is remembered per artwork when its provider allows lasting access.
     var referenceUri by rememberSaveable(projectId) { mutableStateOf(ReferenceImages.get(appContext, projectId)) }
     var referenceCanvas by rememberSaveable(projectId) { mutableStateOf(false) }
     var pageAssist by rememberSaveable(projectId) { mutableStateOf(false) }
@@ -377,11 +380,8 @@ fun CanvasScreen(
         rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
             if (referenceImportProject == projectId && uri != null) {
                 if (uri.scheme == "content") {
-                    runCatching {
-                        appContext.contentResolver.takePersistableUriPermission(uri, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                    }
+                    ReferenceImages.set(appContext, projectId, uri)
                     referenceUri = uri.toString()
-                    ReferenceImages.set(appContext, projectId, referenceUri)
                     showReference = true
                 } else {
                     viewModel.notify("Choose a reference image from an Android document provider")
@@ -567,7 +567,7 @@ fun CanvasScreen(
 
     val ready = uiState as? CanvasUiState.Ready
     LaunchedEffect(ready?.recoveryAvailable) {
-        if (ready?.recoveryAvailable == true) showRecoveryDialog = true
+        showRecoveryDialog = ready?.recoveryAvailable == true
     }
 
     // A new edit, document or export cancels the previous preview and never displays stale bytes.
@@ -1423,7 +1423,7 @@ fun CanvasScreen(
                             color = MaterialTheme.colorScheme.onSurface,
                             modifier =
                                 Modifier
-                                    .align(if (settings.rightHandedInterface) Alignment.TopStart else Alignment.TopEnd)
+                                    .align(if (settings.rightHandedInterface) AbsoluteAlignment.TopLeft else AbsoluteAlignment.TopRight)
                                     .padding(8.dp)
                                     .background(MaterialTheme.colorScheme.surface, RoundedCornerShape(6.dp))
                                     .padding(horizontal = 8.dp, vertical = 4.dp),
@@ -1483,24 +1483,22 @@ fun CanvasScreen(
                             onModify = viewModel::startEyedropper,
                             onUndo = viewModel::undo,
                             onRedo = viewModel::redo,
-                            onQuickMenu = {
-                                // Switched off in Prefs > Gesture controls, a long press on modify does nothing.
+                            onQuickMenu =
                                 if (settings.modifyHoldQuickMenu) {
-                                    canvasView?.cancelActiveGesture()
-                                    quickMenu = true
-                                }
-                            },
+                                    {
+                                        canvasView?.cancelActiveGesture()
+                                        quickMenu = true
+                                    }
+                                } else {
+                                    null
+                                },
                             onHistory = {
                                 canvasView?.cancelActiveGesture()
                                 showHistory = true
                             },
                         ),
-                    modifier =
-                        if (settings.rightHandedInterface) {
-                            Modifier.align(Alignment.CenterEnd).padding(end = 8.dp)
-                        } else {
-                            Modifier.align(Alignment.CenterStart).padding(start = 8.dp)
-                        },
+                    modifier = Modifier.align(Alignment.Center).padding(horizontal = 8.dp),
+                    dockRight = settings.rightHandedInterface,
                 )
             }
             if (showReference && ready != null) {
@@ -1871,57 +1869,41 @@ fun CanvasScreen(
             onDismiss = { effectsLayerId = null },
         )
     }
-    if (showRecoveryDialog) {
-        AlertDialog(
-            // A tap outside the dialog or system Back dismisses the dialog without deleting recoverable artwork.
-            onDismissRequest = {
+    if (ready?.recoveryAvailable == true && (showRecoveryDialog || resolvingRecovery)) {
+        // A choice can fail. Only dismiss explicitly or when the model clears recoveryAvailable.
+        RecoveryDialog(
+            dirty = dirty,
+            busy = resolvingRecovery,
+            failure = recoveryFailure,
+            onDismiss = {
                 viewModel.dismissRecovery()
                 showRecoveryDialog = false
             },
-            title = { Text(stringResource(R.string.canvasscreen_autosave_found)) },
-            text = {
-                Text(stringResource(R.string.canvasscreen_artflow_closed_unexpectedly_the_last))
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    viewModel.recoverAutosave()
-                    showRecoveryDialog = false
-                }) { Text(stringResource(R.string.canvasscreen_recover)) }
-            },
-            dismissButton = {
-                TextButton(onClick = {
-                    viewModel.discardRecovery()
-                    showRecoveryDialog = false
-                }) { Text(stringResource(R.string.canvasscreen_discard)) }
-            },
+            onRecover = viewModel::recoverAutosave,
+            onCopy = viewModel::saveRecoveryCopy,
+            onDiscard = viewModel::discardRecovery,
         )
     }
 
     if (showExitConfirm) {
-        AlertDialog(
-            onDismissRequest = { if (!saving) showExitConfirm = false },
-            title = { Text(stringResource(R.string.canvasscreen_save_changes)) },
-            text = { Text(stringResource(R.string.canvasscreen_this_project_has_unsaved_changes)) },
-            confirmButton = {
-                TextButton(enabled = !saving, onClick = {
-                    viewModel.save {
-                        showExitConfirm = false
-                        onNavigateBack()
-                    }
-                }) { Text(if (saving) "Saving…" else "Save and leave") }
+        CanvasExitDialog(
+            protected = ready?.recoveryAvailable == true,
+            saving = saving,
+            onDismiss = { showExitConfirm = false },
+            onReview = {
+                showExitConfirm = false
+                showRecoveryDialog = true
             },
-            dismissButton = {
-                Row {
-                    TextButton(
-                        enabled = !saving,
-                        onClick = { showExitConfirm = false },
-                    ) { Text(stringResource(R.string.canvasscreen_stay)) }
-                    TextButton(enabled = !saving, onClick = {
-                        viewModel.discardChanges {
-                            showExitConfirm = false
-                            onNavigateBack()
-                        }
-                    }) { Text(stringResource(R.string.canvasscreen_discard_and_leave)) }
+            onSave = {
+                viewModel.save {
+                    showExitConfirm = false
+                    onNavigateBack()
+                }
+            },
+            onDiscard = {
+                viewModel.discardChanges {
+                    showExitConfirm = false
+                    onNavigateBack()
                 }
             },
         )

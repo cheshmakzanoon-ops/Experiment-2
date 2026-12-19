@@ -1,6 +1,7 @@
 package com.artflow.studio.core.export
 
 import java.io.ByteArrayOutputStream
+import java.io.OutputStream
 import kotlin.math.max
 import kotlin.math.min
 
@@ -16,9 +17,13 @@ import kotlin.math.min
  * expose, and it makes the encoder fully unit-testable on the JVM.
  */
 object GifEncoder {
+    /** Faster holds are often promoted to 100 ms by decoders. Keep our playback floor explicit. */
+    internal const val MIN_DELAY_MS = 20
+
     /** With transparency kept, alpha from this value up is opaque; below it the pixel is transparent. */
     private const val HARD_EDGE_ALPHA = 128
     private val OPAQUE_ALPHA = 0xFF000000.toInt()
+    private const val CHECK_INTERVAL = 16_384
 
     /** Graphics Control Extension disposal method 2, shifted into bits 2-4 of the packed field. */
     private const val DISPOSE_TO_BACKGROUND = 2 shl 2
@@ -43,15 +48,38 @@ object GifEncoder {
         keepTransparency: Boolean = false,
         maxColors: Int = 256,
     ): ByteArray {
-        require(frames.isNotEmpty()) { "A GIF needs at least one frame" }
-        require(width > 0 && height > 0) { "GIF dimensions must be positive" }
-        frames.forEachIndexed { index, frame ->
-            require(frame.size == width * height) {
-                "Frame $index has ${frame.size} pixels, expected ${width * height}"
-            }
-        }
-
         val out = ByteArrayOutputStream()
+        write(
+            out,
+            width,
+            height,
+            List(frames.size) { delaysMs.getOrNull(it) ?: 100 },
+            loop,
+            matteColor,
+            keepTransparency,
+            maxColors,
+            checkActive = {},
+            frameAt = frames::get,
+        )
+        return out.toByteArray()
+    }
+
+    /** Quantize each frame on demand and stream the compressed sub-blocks directly to the file. */
+    internal fun write(
+        out: OutputStream,
+        width: Int,
+        height: Int,
+        delaysMs: List<Int>,
+        loop: Boolean,
+        matteColor: Int,
+        keepTransparency: Boolean,
+        maxColors: Int = 256,
+        checkActive: () -> Unit,
+        frameAt: (Int) -> IntArray,
+    ) {
+        require(delaysMs.isNotEmpty()) { "A GIF needs at least one frame" }
+        require(width in 1..65535 && height in 1..65535) { "Invalid GIF dimensions" }
+        val pixelCount = width.toLong() * height
         writeHeader(out, width, height, loop)
 
         val transparentIndex = if (keepTransparency) 0 else -1
@@ -59,10 +87,12 @@ object GifEncoder {
         // clip keeps its total length instead of drifting by the truncation of every frame.
         var targetMs = 0L
         var emittedCs = 0
-        frames.forEachIndexed { index, frame ->
-            val delayMs = (delaysMs.getOrNull(index) ?: 100).coerceIn(20, 100_000)
-            targetMs += delayMs
-            val delayCs = (((targetMs + 5) / 10).toInt() - emittedCs).coerceAtLeast(2)
+        delaysMs.forEachIndexed { index, delay ->
+            checkActive()
+            val frame = frameAt(index)
+            require(frame.size.toLong() == pixelCount) { "Frame $index has ${frame.size} pixels, expected $pixelCount" }
+            targetMs += delay.coerceIn(MIN_DELAY_MS, 100_000)
+            val delayCs = (((targetMs + 5) / 10).toInt() - emittedCs).coerceAtLeast(MIN_DELAY_MS / 10)
             emittedCs += delayCs
             val quantized =
                 Quantizer.quantize(
@@ -70,6 +100,7 @@ object GifEncoder {
                     maxColors = if (keepTransparency) maxColors - 1 else maxColors,
                     matteColor = matteColor,
                     reserveTransparent = keepTransparency,
+                    checkActive = checkActive,
                 )
             writeFrame(
                 out = out,
@@ -79,15 +110,15 @@ object GifEncoder {
                 palette = quantized.palette,
                 delayCs = delayCs,
                 transparentIndex = transparentIndex,
+                checkActive = checkActive,
             )
         }
 
         out.write(0x3B) // trailer
-        return out.toByteArray()
     }
 
     private fun writeHeader(
-        out: ByteArrayOutputStream,
+        out: OutputStream,
         width: Int,
         height: Int,
         loop: Boolean,
@@ -114,13 +145,14 @@ object GifEncoder {
     }
 
     private fun writeFrame(
-        out: ByteArrayOutputStream,
+        out: OutputStream,
         width: Int,
         height: Int,
         indexed: ByteArray,
         palette: IntArray,
         delayCs: Int,
         transparentIndex: Int,
+        checkActive: () -> Unit,
     ) {
         // Graphics control extension: delay + transparency.
         out.write(0x21)
@@ -156,19 +188,33 @@ object GifEncoder {
         // LZW-compressed image data.
         val minCodeSize = 8
         out.write(minCodeSize)
-        val compressed = LzwCompressor.compress(indexed, minCodeSize)
-        var offset = 0
-        while (offset < compressed.size) {
-            val chunk = min(255, compressed.size - offset)
-            out.write(chunk)
-            out.write(compressed, offset, chunk)
-            offset += chunk
-        }
+        val blocks = ImageBlocks(out)
+        LzwCompressor.write(indexed, minCodeSize, blocks, checkActive)
+        blocks.flush()
         out.write(0x00) // block terminator
     }
 
+    private class ImageBlocks(
+        private val output: OutputStream,
+    ) : OutputStream() {
+        private val bytes = ByteArray(255)
+        private var count = 0
+
+        override fun write(value: Int) {
+            bytes[count++] = value.toByte()
+            if (count == bytes.size) flush()
+        }
+
+        override fun flush() {
+            if (count == 0) return
+            output.write(count)
+            output.write(bytes, 0, count)
+            count = 0
+        }
+    }
+
     private fun writeShort(
-        out: ByteArrayOutputStream,
+        out: OutputStream,
         value: Int,
     ) {
         out.write(value and 0xFF)
@@ -203,50 +249,18 @@ object GifEncoder {
             maxColors: Int,
             matteColor: Int,
             reserveTransparent: Boolean,
+            checkActive: () -> Unit = {},
         ): Quantized {
             val targetColors = maxColors.coerceIn(1, if (reserveTransparent) 255 else 256)
-
-            // Composite over the matte colour once so every later step works with opaque colours.
-            val opaque = IntArray(frame.size)
-            for (i in frame.indices) {
-                val pixel = frame[i]
-                val alpha = (pixel ushr 24) and 0xFF
-                when {
-                    // A GIF pixel is either transparent or opaque. Below the threshold it is transparent; at or
-                    // above it, it keeps its own colour. Blending onto the matte would tint the edge.
-                    reserveTransparent && alpha < HARD_EDGE_ALPHA -> {
-                        opaque[i] = matteColor
-                    }
-                    reserveTransparent -> opaque[i] = pixel or OPAQUE_ALPHA
-                    alpha == 0 -> {
-                        opaque[i] = matteColor
-                    }
-                    alpha == 255 -> opaque[i] = pixel
-                    else -> opaque[i] = blend(matteColor, pixel, alpha / 255f)
-                }
-            }
+            val indices = ByteArray(frame.size)
 
             // Flat artwork often fits GIF's palette exactly. Check only up to the available slots,
             // before the bounded histogram would discard low channel bits (255 becoming 248).
-            exactPalette(frame, opaque, targetColors, reserveTransparent)?.let { return it }
+            exactPalette(frame, indices, targetColors, matteColor, reserveTransparent, checkActive)?.let { return it }
 
-            // Histogram, quantised to 5 bits per channel to keep the bucket count manageable.
-            val histogram = HashMap<Int, Int>(1 shl 14)
-            for (color in opaque) {
-                val key = ((color shr 19) and 0x1F shl 10) or ((color shr 11) and 0x1F shl 5) or ((color shr 3) and 0x1F)
-                histogram[key] = (histogram[key] ?: 0) + 1
-            }
-
-            val buckets =
-                histogram.map { (key, count) ->
-                    val r = ((key shr 10) and 0x1F) shl 3
-                    val g = ((key shr 5) and 0x1F) shl 3
-                    val b = (key and 0x1F) shl 3
-                    Bucket((0xFF shl 24) or (r shl 16) or (g shl 8) or b, count)
-                }
-
-            val boxes = mutableListOf(buckets)
+            val boxes = mutableListOf(histogram(frame, matteColor, reserveTransparent, checkActive))
             while (boxes.size < targetColors) {
+                checkActive()
                 val splittable =
                     boxes
                         .withIndex()
@@ -267,13 +281,10 @@ object GifEncoder {
             // A collision replaces an entry; it must never reuse another colour's palette index.
             val cacheColors = IntArray(COLOR_CACHE_SIZE)
             val cacheIndices = IntArray(COLOR_CACHE_SIZE) { -1 }
-            val indices = ByteArray(frame.size)
-            for (i in opaque.indices) {
-                if (reserveTransparent && ((frame[i] ushr 24) and 0xFF) < HARD_EDGE_ALPHA) {
-                    indices[i] = 0
-                    continue
-                }
-                val color = opaque[i]
+            for (i in frame.indices) {
+                if (i % CHECK_INTERVAL == 0) checkActive()
+                val color = gifColor(frame[i], matteColor, reserveTransparent)
+                if (color == 0) continue
                 val cacheSlot = (color xor (color ushr 15)) and (COLOR_CACHE_SIZE - 1)
                 val cached = cacheIndices[cacheSlot]
                 if (cached >= 0 && cacheColors[cacheSlot] == color) {
@@ -289,33 +300,72 @@ object GifEncoder {
             return Quantized(indices, paletteArray)
         }
 
+        /** Resolve each sample on demand, so only one byte per pixel is retained alongside the source. */
+        private fun gifColor(
+            pixel: Int,
+            matteColor: Int,
+            reserveTransparent: Boolean,
+        ): Int {
+            val alpha = pixel ushr 24
+            return when {
+                alpha == 255 -> pixel
+                reserveTransparent -> if (alpha < HARD_EDGE_ALPHA) 0 else pixel or OPAQUE_ALPHA
+                alpha == 0 -> matteColor or OPAQUE_ALPHA
+                else -> blend(matteColor, pixel, alpha / 255f)
+            }
+        }
+
+        private fun histogram(
+            frame: IntArray,
+            matteColor: Int,
+            reserveTransparent: Boolean,
+            checkActive: () -> Unit,
+        ): List<Bucket> {
+            val counts = IntArray(1 shl 15) // Five bits per channel.
+            for (index in frame.indices) {
+                if (index % CHECK_INTERVAL == 0) checkActive()
+                val color = gifColor(frame[index], matteColor, reserveTransparent)
+                // Transparent pixels have a reserved slot. Counting a matte here lets an invisible
+                // background consume a visible colour or dominate the average of a painted region.
+                if (color == 0) continue
+                val key = ((color shr 19) and 0x1F shl 10) or ((color shr 11) and 0x1F shl 5) or ((color shr 3) and 0x1F)
+                counts[key]++
+            }
+            val buckets = mutableListOf<Bucket>()
+            for (key in counts.indices) {
+                if (counts[key] == 0) continue
+                val r = ((key shr 10) and 0x1F) shl 3
+                val g = ((key shr 5) and 0x1F) shl 3
+                val b = (key and 0x1F) shl 3
+                buckets += Bucket(OPAQUE_ALPHA or (r shl 16) or (g shl 8) or b, counts[key])
+            }
+            return buckets
+        }
+
         /** Retains exact colours when they fit, using at most 256 entries while checking. */
         private fun exactPalette(
             frame: IntArray,
-            opaque: IntArray,
+            indices: ByteArray,
             maxColors: Int,
+            matteColor: Int,
             reserveTransparent: Boolean,
+            checkActive: () -> Unit,
         ): Quantized? {
             val offset = if (reserveTransparent) 1 else 0
             val colors = linkedMapOf<Int, Int>()
-            for (index in opaque.indices) {
-                if (reserveTransparent && (frame[index] ushr 24) < HARD_EDGE_ALPHA) continue
-                val color = opaque[index]
-                if (color !in colors) {
-                    if (colors.size == maxColors) return null
-                    colors[color] = colors.size + offset
-                }
+            for (index in frame.indices) {
+                if (index % CHECK_INTERVAL == 0) checkActive()
+                val color = gifColor(frame[index], matteColor, reserveTransparent)
+                if (color == 0) continue
+                val slot =
+                    colors.getOrPut(color) {
+                        if (colors.size == maxColors) return null
+                        colors.size + offset
+                    }
+                indices[index] = slot.toByte()
             }
             val palette = IntArray(colors.size + offset)
             colors.forEach { (color, index) -> palette[index] = color }
-            val indices =
-                ByteArray(frame.size) { index ->
-                    if (reserveTransparent && (frame[index] ushr 24) < HARD_EDGE_ALPHA) {
-                        0
-                    } else {
-                        colors.getValue(opaque[index]).toByte()
-                    }
-                }
             return Quantized(indices, palette)
         }
 
@@ -393,7 +443,9 @@ object GifEncoder {
                     break
                 }
             }
-            return sorted.subList(0, splitIndex) to sorted.subList(splitIndex, sorted.size)
+            // Keep only the two partitions. A subList view would retain its entire sorted parent
+            // through subsequent splits, particularly when a small area contains most colours.
+            return sorted.take(splitIndex) to sorted.drop(splitIndex)
         }
 
         private fun averageColor(box: List<Bucket>): Int {
@@ -456,12 +508,22 @@ object GifEncoder {
             indices: ByteArray,
             minCodeSize: Int,
         ): ByteArray {
+            val out = ByteArrayOutputStream()
+            write(indices, minCodeSize, out) {}
+            return out.toByteArray()
+        }
+
+        internal fun write(
+            indices: ByteArray,
+            minCodeSize: Int,
+            out: OutputStream,
+            checkActive: () -> Unit,
+        ) {
             val clearCode = 1 shl minCodeSize
             val endCode = clearCode + 1
             var codeSize = minCodeSize + 1
             var nextCode = endCode + 1
 
-            val out = ByteArrayOutputStream()
             var bitBuffer = 0
             var bitCount = 0
 
@@ -476,49 +538,45 @@ object GifEncoder {
             }
 
             // Dictionary keyed by (prefix << 8) | nextByte.
-            var dictionary = HashMap<Int, Int>(1 shl 13)
-
-            fun resetDictionary() {
-                dictionary = HashMap(1 shl 13)
-                nextCode = endCode + 1
-                codeSize = minCodeSize + 1
-            }
+            val dictionary = HashMap<Int, Int>(1 shl 13)
 
             writeCode(clearCode)
 
-            var prefix = -1
-            indices.forEach { byte ->
-                val current = byte.toInt() and 0xFF
-                if (prefix == -1) {
-                    prefix = current
-                    return@forEach
-                }
+            var prefix = if (indices.isEmpty()) -1 else indices[0].toInt() and 0xFF
+            for (index in 1 until indices.size) {
+                if (index % CHECK_INTERVAL == 0) checkActive()
+                val current = indices[index].toInt() and 0xFF
                 val key = (prefix shl 8) or current
                 val existing = dictionary[key]
                 if (existing != null) {
                     prefix = existing
-                } else {
-                    writeCode(prefix)
-                    if (nextCode < MAX_CODE) {
-                        dictionary[key] = nextCode++
-                        // The decoder adds its entry one code later than the encoder, so it widens
-                        // once the code after next would not fit; widen at that same point.
-                        if (nextCode > (1 shl codeSize) && codeSize < MAX_CODE_SIZE) codeSize++
-                    } else {
-                        // The dictionary is full: tell the decoder to start over.
-                        writeCode(clearCode)
-                        resetDictionary()
-                    }
-                    prefix = current
+                    continue
                 }
+                writeCode(prefix)
+                if (nextCode < MAX_CODE) {
+                    dictionary[key] = nextCode++
+                    // The decoder adds its entry one code later than the encoder, so it widens
+                    // once the code after next would not fit; widen at that same point.
+                    if (nextCode > (1 shl codeSize) && codeSize < MAX_CODE_SIZE) codeSize++
+                } else {
+                    writeCode(clearCode)
+                    dictionary.clear()
+                    nextCode = endCode + 1
+                    codeSize = minCodeSize + 1
+                }
+                prefix = current
             }
 
-            if (prefix != -1) writeCode(prefix)
+            if (prefix != -1) {
+                writeCode(prefix)
+                // Reading the last prefix lets the decoder add its pending dictionary entry.
+                // Even the end marker must use the wider code when that entry fills the table.
+                if (nextCode == (1 shl codeSize) && codeSize < MAX_CODE_SIZE) codeSize++
+            }
             writeCode(endCode)
 
             // Flush remaining bits.
             if (bitCount > 0) out.write(bitBuffer and 0xFF)
-            return out.toByteArray()
         }
     }
 }

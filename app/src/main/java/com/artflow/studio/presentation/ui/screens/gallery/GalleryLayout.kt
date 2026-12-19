@@ -5,7 +5,9 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.MoreVert
@@ -13,6 +15,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.rememberVectorPainter
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
@@ -22,6 +25,7 @@ import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.artflow.studio.R
 import com.artflow.studio.domain.model.Project
+import com.artflow.studio.presentation.ui.viewmodel.MAX_STACK_NAME
 import java.io.File
 
 /** What the gallery grid shows: stacks first, then loose artworks (or a stack's contents, or search hits). */
@@ -29,6 +33,9 @@ internal data class GalleryLayout(
     val stacks: List<Pair<String, List<Project>>>,
     val projects: List<Project>,
 ) {
+    /** Selection is scoped to visible cards, even as Room updates stack membership. */
+    fun selected(ids: Set<Long>?): List<Project> = if (ids.isNullOrEmpty()) emptyList() else projects.filter { it.id in ids }
+
     companion object {
         fun of(
             projects: List<Project>,
@@ -64,7 +71,7 @@ internal class StackMenu(
 internal fun StackCard(
     name: String,
     members: List<Project>,
-    menu: StackMenu,
+    menu: StackMenu?,
     modifier: Modifier = Modifier,
     onOpen: () -> Unit,
 ) {
@@ -88,7 +95,7 @@ internal fun StackCard(
                     )
                 }
             }
-            StackMenuButton(name, menu, Modifier.align(Alignment.TopEnd))
+            if (menu != null) StackMenuButton(name, menu, Modifier.align(Alignment.TopEnd))
         }
     }
 }
@@ -102,7 +109,13 @@ private fun StackPreviews(members: List<Project>) {
             .aspectRatio(1.35f)
             .background(MaterialTheme.colorScheme.surfaceVariant),
     ) {
-        val previews = members.mapNotNull { it.thumbnailPath?.let(::File)?.takeIf(File::exists) }.take(4)
+        // Coil handles missing files off the main thread. A large stack only needs its first four previews.
+        val previews =
+            members
+                .asSequence()
+                .mapNotNull { it.thumbnailPath?.let(::File) }
+                .take(4)
+                .toList()
         if (previews.isEmpty()) {
             Icon(Icons.Default.Folder, contentDescription = null, modifier = Modifier.align(Alignment.Center))
         } else {
@@ -113,6 +126,7 @@ private fun StackPreviews(members: List<Project>) {
                             AsyncImage(
                                 model = file,
                                 contentDescription = null,
+                                error = rememberVectorPainter(Icons.Default.Folder),
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier.weight(1f).fillMaxHeight(),
                             )
@@ -164,11 +178,12 @@ internal fun StackDialog(
     onMove: (String?) -> Unit,
 ) {
     var name by remember(title) { mutableStateOf("") }
+    val collision = name.trim() in stacks
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(title) },
+        title = { Text(title, maxLines = 2, overflow = TextOverflow.Ellipsis) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 LazyColumn(Modifier.heightIn(max = 220.dp)) {
                     items(stacks.filter { it != current }) { stack ->
                         TextButton(onClick = { onMove(stack) }, modifier = Modifier.fillMaxWidth()) {
@@ -178,9 +193,11 @@ internal fun StackDialog(
                 }
                 OutlinedTextField(
                     value = name,
-                    onValueChange = { name = it.take(60) },
+                    onValueChange = { name = it.filterNot(Char::isISOControl).take(MAX_STACK_NAME) },
                     label = { Text(stringResource(R.string.gallerylayout_new_stack)) },
                     singleLine = true,
+                    isError = collision,
+                    supportingText = { if (collision) Text(stringResource(R.string.gallery_stack_name_taken)) },
                     modifier = Modifier.fillMaxWidth(),
                 )
                 if (current != null) {
@@ -191,7 +208,7 @@ internal fun StackDialog(
         confirmButton = {
             TextButton(
                 onClick = { onMove(name) },
-                enabled = name.isNotBlank(),
+                enabled = name.isNotBlank() && !collision,
             ) { Text(stringResource(R.string.gallerylayout_create_stack)) }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) } },

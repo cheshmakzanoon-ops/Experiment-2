@@ -4,6 +4,7 @@ import android.content.Context
 import com.artflow.studio.core.color.ColorProfile
 import com.artflow.studio.core.export.ProcreateReader
 import com.artflow.studio.core.export.ProcreateWriter
+import com.artflow.studio.core.pixels.IntBounds
 import com.artflow.studio.core.pixels.PixelBuffer
 import com.artflow.studio.core.pixels.SelectionMask
 import com.artflow.studio.data.export.LayerImports
@@ -255,9 +256,45 @@ class AtomicLayerImportTest {
             source.pixels.fill(0)
             val placed = requireNotNull(repository.layerPixels(id))
             assertEquals(RED, placed.getSafe(1, 1))
+            assertEquals(IntBounds(1, 1, 2, 2), placed.contentBounds())
             assertEquals(depth + 1, repository.undoDepth)
             assertTrue(repository.undo())
             assertFalse(repository.getAllLayers().any { it.id == id })
+        }
+
+    @Test
+    fun matchingAspectRatioFillsTheCanvasWithoutAnEmptyLastRowOrColumn() =
+        runTest {
+            repository.createCanvas(16, 16, 72)
+            // 41 * (16f / 41) is just below 16. Truncation shrinks both edges to 15.
+            val id = LayerImports.insertImage(repository, PixelBuffer.filled(41, 41, RED))
+            assertArrayEquals(IntArray(16 * 16) { RED }, requireNotNull(repository.layerPixels(id)).pixels)
+        }
+
+    @Test
+    fun fittedPhotosRoundTheShortEdgeToTheNearestPixelAndRemainCentered() =
+        runTest {
+            repository.createCanvas(8, 8, 72)
+            val landscape = LayerImports.insertImage(repository, PixelBuffer.filled(12, 7, RED))
+            val portrait = LayerImports.insertImage(repository, PixelBuffer.filled(7, 12, BLUE))
+            assertEquals(IntBounds(0, 1, 7, 5), requireNotNull(repository.layerPixels(landscape)).contentBounds())
+            assertEquals(IntBounds(1, 0, 5, 7), requireNotNull(repository.layerPixels(portrait)).contentBounds())
+        }
+
+    @Test
+    fun reducedPhotoRetainsThinLinesAndConvertsTheResultIntoTheDocumentProfile() =
+        runTest {
+            repository.createCanvas(1, 1, 72)
+            assertTrue(repository.setColorProfile(ColorProfile.DISPLAY_P3, undoable = false))
+            val source = PixelBuffer.filled(4, 4, 0x000000FF)
+            for (y in 0 until source.height) {
+                source.setSafe(0, y, 0x80FF0000.toInt())
+                source.setSafe(3, y, 0x4000FF00)
+            }
+            val id = LayerImports.insertImage(repository, source)
+            // The two edge columns give sRGB (170, 85, 0) at alpha 48. LittleCMS 2.19 gives
+            // Display P3 (159, 90, 31) when converting the filtered color once.
+            assertEquals(0x309F5A1F, requireNotNull(repository.layerPixels(id)).pixels.single())
         }
 
     private fun plan(destination: LayerImportDestination): PreparedLayerImport =

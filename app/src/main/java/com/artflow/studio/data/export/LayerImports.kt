@@ -1,10 +1,12 @@
 package com.artflow.studio.data.export
 
+import com.artflow.studio.core.canvas.CanvasOperations
 import com.artflow.studio.core.color.ColorProfile
 import com.artflow.studio.core.color.ColorProfiles
 import com.artflow.studio.core.export.ProcreateReader
 import com.artflow.studio.core.export.PsdCodec
 import com.artflow.studio.core.export.PsdFolders
+import com.artflow.studio.core.pixels.PhotoResampling
 import com.artflow.studio.core.pixels.PixelBuffer
 import com.artflow.studio.core.pixels.SelectionMask
 import com.artflow.studio.domain.model.layer.Layer
@@ -36,18 +38,13 @@ object LayerImports {
             .importLayers { destination ->
                 destination.requireCapacity(1, 1)
                 val image = decode()
-                coroutineContext.ensureActive()
+                val context = coroutineContext
+                context.ensureActive()
                 val plane = destination.width.toLong() * destination.height * BYTES_PER_PIXEL
                 check(image.pixels.size.toLong() * BYTES_PER_PIXEL + plane * WORKING_COPIES <= importBudget()) { MEMORY_MESSAGE }
-                val fit = minOf(1f, destination.width.toFloat() / image.width, destination.height.toFloat() / image.height)
-                val scaled =
-                    if (fit < 1f) {
-                        val width = (image.width * fit).toInt().coerceAtLeast(1)
-                        val height = (image.height * fit).toInt().coerceAtLeast(1)
-                        image.scaled(width, height)
-                    } else {
-                        image
-                    }
+                val (width, height) = CanvasOperations.fitInside(image.width, image.height, destination.width, destination.height)
+                val scaled = PhotoResampling.reduce(image, width, height) { context.ensureActive() }
+                context.ensureActive()
                 val pixels =
                     place(
                         destination,

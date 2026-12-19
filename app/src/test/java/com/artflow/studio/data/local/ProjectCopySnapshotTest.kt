@@ -36,6 +36,80 @@ class ProjectCopySnapshotTest {
     }
 
     @Test
+    fun recoveryBecomesAnIndependentSavedArtworkEvenWithAnUnreadablePrimary() =
+        runBlocking {
+            storage.documentFile(PROJECT).writeText("damaged")
+            storage.saveFlattened(PROJECT, byteArrayOf(10))
+            storage.saveThumbnail(PROJECT, byteArrayOf(20))
+            val pixels = byteArrayOf(4, 5, 6)
+            val raster = storage.writeRaster(PROJECT, 1, 1, pixels)
+            storage.saveAutosave(PROJECT, document("Recovery", raster))
+            val original = storage.autosaveFile(PROJECT).readBytes()
+
+            val saved = storage.copyRecovery(PROJECT, COPY)
+            assertEquals("Recovery", saved.layers.single().name)
+            assertArrayEquals(original, storage.documentFile(COPY).readBytes())
+            assertArrayEquals(original, storage.autosaveFile(PROJECT).readBytes())
+            assertFalse(storage.hasAutosave(COPY))
+            assertFalse(storage.thumbnailFile(COPY).exists())
+            assertFalse(storage.flattenedFile(COPY).exists())
+
+            storage.retireCopiedAutosave(PROJECT, COPY)
+            assertFalse(storage.hasAutosave(PROJECT))
+            assertEquals("damaged", storage.documentFile(PROJECT).readText())
+            storage.deleteProjectFiles(PROJECT)
+            assertEquals(
+                "Recovery",
+                storage
+                    .loadDocument(COPY)!!
+                    .layers
+                    .single()
+                    .name,
+            )
+            assertArrayEquals(pixels, storage.readRaster(COPY, raster))
+        }
+
+    @Test
+    fun aDifferentAutosaveOfTheSameLengthCannotBeClearedByAnOlderCopy() =
+        runBlocking {
+            storage.saveAutosave(PROJECT, document("First").copy(savedAt = 1L))
+            storage.copyRecovery(PROJECT, COPY)
+            storage.saveAutosave(PROJECT, document("Later").copy(savedAt = 1L))
+            assertEquals(storage.documentFile(COPY).length(), storage.autosaveFile(PROJECT).length())
+            val result = runCatching { storage.retireCopiedAutosave(PROJECT, COPY) }
+            assertTrue(result.exceptionOrNull() is IllegalStateException)
+            assertEquals(
+                "Later",
+                storage
+                    .loadAutosave(PROJECT)!!
+                    .layers
+                    .single()
+                    .name,
+            )
+            assertEquals(
+                "First",
+                storage
+                    .loadDocument(COPY)!!
+                    .layers
+                    .single()
+                    .name,
+            )
+        }
+
+    @Test
+    fun failedRecoveryCopyNeverRemovesTheSourceOrPublishesAPartialDestination() =
+        runBlocking {
+            val missing = runCatching { storage.copyRecovery(PROJECT, COPY) }
+            assertTrue(missing.exceptionOrNull() is IllegalStateException)
+            storage.saveAutosave(PROJECT, document("Only copy"))
+            val original = storage.autosaveFile(PROJECT).readBytes()
+            val failed = runCatching { storage.copyRecovery(PROJECT, COPY) { throw IOException("Disk full") } }
+            assertTrue(failed.exceptionOrNull() is IOException)
+            assertFalse(storage.projectDirectoryExists(COPY))
+            assertArrayEquals(original, storage.autosaveFile(PROJECT).readBytes())
+        }
+
+    @Test
     fun `source save and pruning cannot remove either captured copy generation`() =
         runBlocking {
             val savedPixels = byteArrayOf(1, 2, 3)

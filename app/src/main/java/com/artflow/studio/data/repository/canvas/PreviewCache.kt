@@ -73,13 +73,22 @@ internal class PreviewCache {
         val current = extentsOf(strokes)
         val cached = composite?.takeIf { it.width == width && it.height == height && reusable(key, damage) }
         val dirty = cached?.let { damage?.region?.let { area -> clip(union(dirtyRegion(current, width, height), area), width, height) } }
-        this.key = key
+        // Damage was consumed when this snapshot was taken. On failure even the previous
+        // key is unsafe: an in-place edit may have changed pixels without changing identity.
+        this.key = null
+        val frame =
+            if (cached == null || dirty == null || dirty.width.toLong() * dirty.height * 2 > width.toLong() * height) {
+                val full = render(null)
+                require(full.width == width && full.height == height) { "Preview size mismatch" }
+                CanvasRepository.PreviewFrame(full, null)
+            } else {
+                if (!dirty.isEmpty) paste(cached, render(dirty), dirty)
+                CanvasRepository.PreviewFrame(cached, dirty)
+            }
+        composite = frame.buffer
         extents = current
-        if (cached == null || dirty == null || dirty.width.toLong() * dirty.height * 2 > width.toLong() * height) {
-            return CanvasRepository.PreviewFrame(render(null).also { composite = it }, null)
-        }
-        if (!dirty.isEmpty) paste(cached, render(dirty), dirty)
-        return CanvasRepository.PreviewFrame(cached, dirty)
+        this.key = key
+        return frame
     }
 
     private fun extentsOf(strokes: List<Stroke>): Map<String, Extent> {

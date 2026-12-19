@@ -1,5 +1,7 @@
 package com.artflow.studio
 
+import android.Manifest
+import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.ContextWrapper
@@ -7,17 +9,24 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Looper
 import android.provider.OpenableColumns
+import androidx.activity.compose.LocalActivityResultRegistryOwner
+import androidx.activity.result.ActivityResultRegistry
+import androidx.activity.result.ActivityResultRegistryOwner
+import androidx.activity.result.contract.ActivityResultContract
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
+import androidx.core.app.ActivityOptionsCompat
+import androidx.core.content.FileProvider
 import androidx.lifecycle.viewModelScope
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
@@ -73,10 +82,37 @@ class EditorExportHandoffDeviceTest {
     private lateinit var database: ArtFlowDatabase
     private lateinit var canvas: CanvasRepositoryImpl
     private lateinit var viewModel: CanvasViewModel
+    private lateinit var restore: StateRestorationTester
     private var projectId = 0L
     private val attempts = CopyOnWriteArrayList<Intent>()
+    private val documents = CopyOnWriteArrayList<Pair<Int, Intent>>()
+    private val permissions = CopyOnWriteArrayList<Pair<Int, String>>()
+    private val registry =
+        object : ActivityResultRegistry() {
+            override fun <I, O> onLaunch(
+                requestCode: Int,
+                contract: ActivityResultContract<I, O>,
+                input: I,
+                options: ActivityOptionsCompat?,
+            ) {
+                when (input) {
+                    is Intent -> {
+                        documents += requestCode to input
+                        if (missingPicker) throw ActivityNotFoundException("No picker installed")
+                    }
+                    is String -> permissions += requestCode to input
+                    else -> error("Unexpected export launcher")
+                }
+            }
+        }
+    private val owner =
+        object : ActivityResultRegistryOwner {
+            override val activityResultRegistry: ActivityResultRegistry = registry
+        }
 
     @Volatile private var missingViewer = false
+
+    @Volatile private var missingPicker = false
 
     @Before
     fun setup() {
@@ -112,7 +148,8 @@ class EditorExportHandoffDeviceTest {
             assertTrue(ready.toString(), ready is CanvasUiState.Ready)
         }
         paint(RED)
-        compose.setContent {
+        restore = StateRestorationTester(compose)
+        restore.setContent {
             val activityContext = LocalContext.current
             val launchContext =
                 remember(activityContext) {
@@ -122,7 +159,7 @@ class EditorExportHandoffDeviceTest {
                         }
                     }
                 }
-            CompositionLocalProvider(LocalContext provides launchContext) {
+            CompositionLocalProvider(LocalContext provides launchContext, LocalActivityResultRegistryOwner provides owner) {
                 MaterialTheme {
                     val state by viewModel.exportState.collectAsState()
                     ExportSheet(
@@ -147,6 +184,84 @@ class EditorExportHandoffDeviceTest {
         canvas.dispose()
         database.close()
         storage.deleteProjectFiles(projectId)
+    }
+
+    @Test
+    fun restoredSaveFilePickerKeepsTheOriginalPixelsWhenTheSourceIsReplacedWhileChoosing() {
+        val result = export()
+        val original = File(result.filePath).readBytes()
+        val (code, intent) = clickSaveFile(1)
+        assertEquals(Intent.ACTION_CREATE_DOCUMENT, intent.action)
+        assertTrue(intent.hasCategory(Intent.CATEGORY_OPENABLE))
+        assertEquals(result.fileName, intent.getStringExtra(Intent.EXTRA_TITLE))
+        assertEquals("image/png", intent.type)
+        compose.onNodeWithText("Save file").performScrollTo().performClick()
+        restore.emulateSavedInstanceStateRestore()
+        assertEquals(1, documents.size)
+
+        val replacement = BitmapPixelBridge.toPngBytes(PixelBuffer.filled(WIDTH, HEIGHT, BLUE))
+        runBlocking { storage.saveExport(projectId, result.fileName, replacement) }
+        val chosen = destination("copy.png")
+        answer(code, chosen)
+
+        assertEquals("Saved the exported file to the chosen location", nextMessage())
+        assertArrayEquals(original, chosen.readBytes())
+        assertPixels(RED, chosen.readBytes())
+        assertArrayEquals(replacement, File(result.filePath).readBytes())
+    }
+
+    @Test
+    fun lateSaveFileResponseCannotConsumeANewerSameNameExportsPicker() {
+        val first = export()
+        val old = clickSaveFile(1).first
+        compose.onNodeWithText("Export another").performScrollTo().performClick()
+        paint(BLUE)
+        val next = export()
+        assertEquals(first.filePath, next.filePath)
+        val current = clickSaveFile(2).first
+        assertNotEquals(old, current)
+        val untouched = destination("old.png")
+        val previous = untouched.readBytes()
+        val chosen = destination("new.png")
+
+        answer(old, untouched)
+        answer(current, chosen)
+
+        assertEquals("Saved the exported file to the chosen location", nextMessage())
+        assertArrayEquals(previous, untouched.readBytes())
+        assertArrayEquals(File(next.filePath).readBytes(), chosen.readBytes())
+        assertPixels(BLUE, chosen.readBytes())
+    }
+
+    @Test
+    fun failedPickerLaunchReleasesTheRequestForAnotherSaveFileAttempt() {
+        val result = export()
+        missingPicker = true
+        val failed = clickSaveFile(1).first
+        assertTrue(nextMessage().contains("Could not save"))
+        missingPicker = false
+        val retry = clickSaveFile(2).first
+        assertNotEquals(failed, retry)
+        val chosen = destination("retry.png")
+        answer(retry, chosen)
+        assertEquals("Saved the exported file to the chosen location", nextMessage())
+        assertArrayEquals(File(result.filePath).readBytes(), chosen.readBytes())
+    }
+
+    @Test
+    fun storagePermissionDenialLeavesSaveFileAvailableForTheSameResult() {
+        val result = export()
+        // Exercise the API 26–28 permission branch through its actual Compose launcher on every test device.
+        compose.runOnIdle { viewModel.exportToGallery(result, needsPermission = true) }
+        compose.waitUntil(10_000) { permissions.size == 1 }
+        val (code, permission) = permissions.single()
+        assertEquals(Manifest.permission.WRITE_EXTERNAL_STORAGE, permission)
+        compose.runOnIdle { registry.dispatchResult(code, false) }
+        assertEquals("Storage permission was not granted. Use Save file instead.", nextMessage())
+        val chosen = destination("fallback.png")
+        answer(clickSaveFile(1).first, chosen)
+        assertEquals("Saved the exported file to the chosen location", nextMessage())
+        assertArrayEquals(File(result.filePath).readBytes(), chosen.readBytes())
     }
 
     @Test
@@ -269,6 +384,24 @@ class EditorExportHandoffDeviceTest {
         compose.onNodeWithText(label).performScrollTo().performClick()
         compose.waitUntil(10_000) { attempts.size == count }
     }
+
+    private fun clickSaveFile(count: Int): Pair<Int, Intent> {
+        compose.onNodeWithText("Save file").performScrollTo().performClick()
+        compose.waitUntil(10_000) { documents.size == count }
+        return documents.last()
+    }
+
+    private fun destination(name: String) = File(storage.exportsDir(projectId), name).apply { writeBytes(ByteArray(4096) { 123 }) }
+
+    private fun answer(
+        code: Int,
+        chosen: File,
+    ) {
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", chosen)
+        compose.runOnIdle { registry.dispatchResult(code, Activity.RESULT_OK, Intent().setData(uri)) }
+    }
+
+    private fun nextMessage(): String = runBlocking { withTimeout(10_000) { viewModel.messageFlow.first() } }
 
     private fun paint(color: Int) =
         runBlocking(Dispatchers.Main) {

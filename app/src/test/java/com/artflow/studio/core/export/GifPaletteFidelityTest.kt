@@ -58,4 +58,26 @@ class GifPaletteFidelityTest {
         assertEquals(255, decoded[2] ushr 24)
         assertEquals(decoded[1], decoded[2])
     }
+
+    @Test
+    fun invisibleBackgroundCannotConsumeOneOfThe255VisibleSlotsDuringReduction() {
+        // The 256th visible colour shares a histogram cell with black. Everything else should
+        // fit, even when a much larger translucent region is discarded at the GIF alpha cutoff.
+        val colours = IntArray(255) { 0xFF000000.toInt() or ((it and 31) shl 3) or ((it shr 5) shl 11) }
+        val pixels = colours + 0xFF000001.toInt() + IntArray(4096) { 0x7F3060F0 }
+        val restored = decoded(pixels, transparency = true)
+        assertArrayEquals(colours, restored.copyOf(colours.size))
+        assertEquals(colours.first(), restored[colours.size])
+        assertEquals(0, restored.last() ushr 24)
+    }
+
+    @Test
+    fun manyDictionaryResetsAndSubBlocksKeepExactHighEntropyIndices() {
+        val width = 384
+        val random = kotlin.random.Random(123)
+        val pixels = IntArray(width * width) { 0xFF102000.toInt() or random.nextInt(256) }
+        val bytes = GifEncoder.encode(listOf(pixels), width, width, listOf(100))
+        val image = requireNotNull(ImageIO.read(ByteArrayInputStream(bytes)))
+        assertArrayEquals(pixels, image.getRGB(0, 0, width, width, null, 0, width))
+    }
 }

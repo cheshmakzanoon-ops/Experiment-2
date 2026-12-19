@@ -106,10 +106,18 @@ class JsonPreflightTest {
             }
         // One array token plus 524,287 scalar tokens reaches the default ceiling exactly.
         val boundary = "[" + "0,".repeat(524_286) + "0]"
-        JsonReadBudget(72L * 1024 * 1024).check(boundary, defaults)
+        // Pin headroom so earlier tests and GC timing cannot replace a token refusal with
+        // an unrelated heap refusal. Also exercise the independent byte limit one byte short.
+        val allowance = 72L * 1024 * 1024
+        val cost = boundary.length.toLong() * Char.SIZE_BYTES + 524_288L * 128
+        val budget = JsonReadBudget.fromSnapshot(allowance, allowance)
+        budget.check(boundary, defaults)
+        assertEquals(allowance - cost, budget.remainingBytes)
+        val short = JsonReadBudget.fromSnapshot(allowance, cost - 1, "Insufficient headroom")
+        assertEquals("Insufficient headroom", assertThrows(JsonLimitException::class.java) { short.check(boundary, defaults) }.message)
         val failure =
             assertThrows(JsonLimitException::class.java) {
-                JsonReadBudget(72L * 1024 * 1024).check(boundary.dropLast(1) + ",0]", defaults)
+                JsonReadBudget.fromSnapshot(allowance, allowance).check(boundary.dropLast(1) + ",0]", defaults)
             }
         assertEquals(defaults.message, failure.message)
     }

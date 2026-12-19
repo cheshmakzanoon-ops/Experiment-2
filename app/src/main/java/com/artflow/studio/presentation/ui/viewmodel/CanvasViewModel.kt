@@ -1,7 +1,6 @@
 package com.artflow.studio.presentation.ui.viewmodel
 
 import android.content.Intent
-import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.artflow.studio.core.animation.AnimationTimeline
@@ -11,7 +10,6 @@ import com.artflow.studio.core.canvas.LayerTransform
 import com.artflow.studio.core.canvas.StylusButtons
 import com.artflow.studio.core.color.ColorHarmony
 import com.artflow.studio.core.color.ColorProfile
-import com.artflow.studio.core.color.ColorProfiles
 import com.artflow.studio.core.color.Palette
 import com.artflow.studio.core.color.PaletteLibrary
 import com.artflow.studio.core.export.ExportFormat
@@ -46,7 +44,6 @@ import com.artflow.studio.domain.model.layer.LayerEffects
 import com.artflow.studio.domain.model.settings.AppSettings
 import com.artflow.studio.domain.model.settings.PressureAndSmoothing
 import com.artflow.studio.domain.repository.ProjectRepository
-import com.artflow.studio.domain.repository.canvas.CanvasInvalidationEvent
 import com.artflow.studio.domain.repository.canvas.CanvasRepository
 import com.artflow.studio.domain.repository.settings.SettingsRepository
 import com.artflow.studio.presentation.ui.components.canvas.EditorInput
@@ -112,6 +109,8 @@ sealed class ExportUiState {
 
     data class Done(
         val result: ExportResult,
+        // Equal metadata from consecutive same-name exports still represents two distinct results.
+        val requestId: Long = 0L,
     ) : ExportUiState()
 
     data class Failed(
@@ -243,6 +242,7 @@ class CanvasViewModel
                 scope = viewModelScope + editorErrors,
                 notify = ::notify,
                 onStateRecovered = { state ->
+                    allowAutosave = true
                     _uiState.value =
                         CanvasUiState.Ready(
                             projectId = currentProjectId,
@@ -257,16 +257,22 @@ class CanvasViewModel
                     refreshLayers()
                     refreshHistory()
                     refreshSelection()
-                    savedSelections.refresh()
                     startObserving()
                     startAutosave()
                 },
                 onDialogDismissed = {
-                    (_uiState.value as? CanvasUiState.Ready)?.let {
-                        _uiState.value = it.copy(recoveryAvailable = false)
+                    if (canvasRepository.isRecoveryPlaceholder) {
+                        showPrimaryLoadError(autosavePending = false)
+                    } else {
+                        (_uiState.value as? CanvasUiState.Ready)?.let {
+                            _uiState.value = it.copy(recoveryAvailable = false)
+                        }
                     }
                 },
             )
+
+        val resolvingRecovery: StateFlow<Boolean> = recoveryController.busy
+        internal val recoveryFailure = recoveryController.failure
 
         /** Creating, renaming, copying, extending and deleting the user's own palettes. */
         val paletteEditor = PaletteEditor(settingsRepository, viewModelScope, editorErrors) { _palettes.value }
@@ -327,6 +333,10 @@ class CanvasViewModel
                         }
                         val recoveryAvailable = canvasRepository.hasRecovery(projectId)
                         recoveryController.onProjectOpened(projectId, recoveryAvailable)
+                        if (canvasRepository.isRecoveryPlaceholder && !recoveryAvailable) {
+                            showPrimaryLoadError(autosavePending = false)
+                            return@launch
+                        }
                         PendingImports.takeProfile(projectId)?.let { canvasRepository.setColorProfile(it, undoable = false) }
                         model.initialize(projectId) { ModelImports.updateProject(projectRepository, it) }
                         refreshAfterSave(projectId)
@@ -344,10 +354,10 @@ class CanvasViewModel
                         refreshLayers()
                         refreshHistory()
                         refreshSelection()
-                        savedSelections.refresh()
                         val recordingRequest = timelapseControlRequest
                         val recording = timelapse.isRecording(projectId)
                         if (recordingRequest === timelapseControlRequest) _timelapseRecording.value = recording
+                        if (canvasRepository.isRecoveryPlaceholder) return@launch
                         startObserving()
                         startAutosave()
                         PendingImports.take(projectId)?.let { (img, priv) ->
@@ -410,11 +420,11 @@ class CanvasViewModel
                         if (revision == timelapseRevision || playbackActive) return@collect
                         try {
                             // Private layers (Insert a private photo) are left out of the recording.
+                            val profile = canvasRepository.getColorProfile()
                             val composite = canvasRepository.compositeWithoutPrivateLayers() ?: return@collect
                             ensureActive()
-                            // Stored values are in the document's profile; the recording is sRGB.
-                            val recorded = ColorProfiles.convert(composite, canvasRepository.getColorProfile(), ColorProfile.SRGB)
-                            timelapse.capture(projectId, recorded, _settings.value.timelapseMaxSide) {
+                            if (canvasRepository.contentRevision != revision || currentProjectId != projectId) return@collect
+                            timelapse.capture(projectId, composite, _settings.value.timelapseMaxSide, profile) {
                                 (_uiState.value as? CanvasUiState.Ready)?.projectId == projectId &&
                                     _settings.value.recordTimelapse &&
                                     _timelapseRecording.value
@@ -435,16 +445,9 @@ class CanvasViewModel
             observationJob =
                 viewModelScope.launch(editorErrors) {
                     _contentRevision.value = canvasRepository.contentRevision
-                    canvasRepository.observeCanvasInvalidation().collect { event ->
+                    canvasRepository.observeCanvasInvalidation().collect {
                         _contentRevision.value = canvasRepository.contentRevision
-                        when (event) {
-                            is CanvasInvalidationEvent.LayersChanged -> refreshLayers()
-                            is CanvasInvalidationEvent.FrameChanged -> {
-                                refreshLayers()
-                                refreshUiStateFrames()
-                            }
-                            else -> refreshLayers()
-                        }
+                        refreshLayers()
                         refreshHistory()
                         _dirty.value = canvasRepository.hasUnsavedChanges()
                         if (canvasRepository.contentRevision != timelapseRevision) timelapseRequests.tryEmit(Unit)
@@ -506,6 +509,7 @@ class CanvasViewModel
          * full-canvas bitmap; at 4096 x 3072 that is over 100 MiB of allocation for an unchanged selection.
          */
         private fun refreshSelection() {
+            savedSelections.refreshIfChanged()
             val revision = canvasRepository.selectionRevision
             if (revision >= 0 && revision == shownSelectionRevision) return
             shownSelectionRevision = revision
@@ -516,7 +520,7 @@ class CanvasViewModel
         private fun refreshUiStateFrames() {
             val state = _uiState.value
             if (state is CanvasUiState.Ready) {
-                val frames = canvasRepository.frames().size
+                val frames = canvasRepository.timeline.value.frames.size
                 val size = canvasRepository.getCanvasSize()
                 _uiState.value =
                     state.copy(
@@ -1467,16 +1471,23 @@ class CanvasViewModel
         }
 
         fun discardChanges(onDiscarded: () -> Unit) {
-            if (_saving.value) return
+            val projectId = currentProjectId
+            if (_saving.value || resolvingRecovery.value || projectId == 0L) return
+            _saving.value = true
             allowAutosave = false
+            recoveryController.cancelPendingBackground()
+            val opening = loadJob
             viewModelScope.launch(editorErrors) {
                 try {
-                    canvasRepository.discardRecovery(currentProjectId)
+                    canvasRepository.discardSessionAutosave(projectId)
+                    if (opening !== loadJob) return@launch
                     _dirty.value = false
                     onDiscarded()
                 } catch (error: Exception) {
-                    allowAutosave = true
+                    if (opening === loadJob) allowAutosave = true
                     throw error
+                } finally {
+                    _saving.value = false
                 }
             }
         }
@@ -1484,9 +1495,25 @@ class CanvasViewModel
         /** Restores the autosave without clearing it until an explicit save succeeds. */
         fun recoverAutosave() = recoveryController.recover(currentProjectId)
 
+        fun saveRecoveryCopy() = recoveryController.saveCopy(currentProjectId, projectRepository::copyRecovery)
+
         fun discardRecovery() = recoveryController.discard(currentProjectId)
 
-        fun dismissRecovery() = recoveryController.dismiss()
+        fun dismissRecovery() {
+            recoveryController.dismiss()
+            if (canvasRepository.isRecoveryPlaceholder) showPrimaryLoadError(autosavePending = true)
+        }
+
+        private fun showPrimaryLoadError(autosavePending: Boolean) {
+            allowAutosave = false
+            val next =
+                if (autosavePending) {
+                    "Your autosave is still available. Retry to review it or return to the gallery."
+                } else {
+                    "The original file is unchanged. Retry opening it or return to the gallery."
+                }
+            _uiState.value = CanvasUiState.Error("The saved artwork could not be opened. $next")
+        }
 
         /** Time spent changing this artwork, for Canvas information. */
         fun trackedTimeMs(): Long = canvasRepository.trackedTimeMs()
@@ -1587,22 +1614,14 @@ class CanvasViewModel
             }
         }
 
-        fun exportToGallery(result: ExportResult) {
-            viewModelScope.launch(editorErrors) {
-                val path = exporter.publishToGallery(result, project?.name ?: "Artwork")
-                notify(if (path != null) "Saved to the device gallery" else "Could not write to the gallery")
-            }
-        }
+        internal val exportPrompt = exportController.prompt
 
-        fun saveExportToDocument(
-            filePath: String,
-            destination: Uri,
-        ) {
-            viewModelScope.launch(editorErrors) {
-                exporter.writeToDocument(filePath, destination)
-                notify("Saved the exported file to the chosen location")
-            }
-        }
+        fun exportToGallery(
+            result: ExportResult,
+            needsPermission: Boolean,
+        ) = exportController.save(ExportPrompt.Gallery(result, needsPermission), ::notify)
+
+        fun saveExportToDocument(result: ExportResult) = exportController.save(ExportPrompt.Document(result), ::notify)
 
         /** A delayed share/open belongs to this exact completed result, not a later same-name export. */
         suspend fun launchExport(

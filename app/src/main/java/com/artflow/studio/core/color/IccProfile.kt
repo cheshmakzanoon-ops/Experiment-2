@@ -7,24 +7,38 @@ import kotlin.math.roundToInt
 /** ICC v2 display profiles written from primaries, so exports carry their colour space. */
 object IccProfile {
     /** Display P3: P3 primaries, D65 white and the sRGB curve; colorants adapted to D50. */
-    val displayP3: ByteArray by lazy {
+    val displayP3: ByteArray by lazy { buildDisplayP3(CURVE_POINTS) }
+
+    // A short APNG probe must see the animation controls and first IDAT header. An entry
+    // for each 8-bit channel value plus its midpoints keeps the ICC v2 curve exact at every
+    // input level without depending on how well the device's zlib compresses a longer table.
+    private val compactP3: ByteArray by lazy { buildDisplayP3(2 * 255 + 1) }
+
+    private fun buildDisplayP3(points: Int): ByteArray =
         build(
             "Display P3",
             floatArrayOf(0.515102f, 0.241182f, -0.001050f),
             floatArrayOf(0.291965f, 0.692236f, 0.041882f),
             floatArrayOf(0.157153f, 0.066574f, 0.784073f),
+            curve(points),
         )
-    }
 
-    fun forProfile(profile: ColorProfile): ByteArray? = if (profile == ColorProfile.DISPLAY_P3) displayP3 else null
+    fun forProfile(
+        profile: ColorProfile,
+        compact: Boolean = false,
+    ): ByteArray? =
+        when (profile) {
+            ColorProfile.DISPLAY_P3 -> if (compact) compactP3 else displayP3
+            ColorProfile.SRGB -> null
+        }
 
     private fun build(
         description: String,
         red: FloatArray,
         green: FloatArray,
         blue: FloatArray,
+        curve: ByteArray,
     ): ByteArray {
-        val curve = curve()
         val tags =
             listOf(
                 "desc" to descriptionTag(description),
@@ -75,10 +89,10 @@ object IccProfile {
             .putInt(fixed(xyz[2]))
             .array()
 
-    private fun curve(): ByteArray {
-        val out = ByteBuffer.allocate(12 + CURVE_POINTS * 2)
-        out.put("curv".toByteArray(Charsets.US_ASCII)).putInt(0).putInt(CURVE_POINTS)
-        repeat(CURVE_POINTS) { out.putShort((ColorProfiles.toLinear(it / (CURVE_POINTS - 1f)) * 65535f).roundToInt().toShort()) }
+    private fun curve(points: Int): ByteArray {
+        val out = ByteBuffer.allocate(12 + points * 2)
+        out.put("curv".toByteArray(Charsets.US_ASCII)).putInt(0).putInt(points)
+        repeat(points) { out.putShort((ColorProfiles.toLinear(it / (points - 1f)) * 65535f).roundToInt().toShort()) }
         return out.array()
     }
 
