@@ -5,6 +5,7 @@ import android.content.ContextWrapper
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.requiredWidth
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
@@ -21,6 +22,10 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.LifecycleRegistry
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewModelScope
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
@@ -137,6 +142,35 @@ class GalleryControlsDeviceTest {
     }
 
     @Test
+    fun anImportCompletedAfterOpeningACardWaitsForTheGalleryAndSurvivesRecreation() {
+        val destination =
+            object : LifecycleOwner {
+                override val lifecycle = LifecycleRegistry(this)
+            }
+        compose.runOnUiThread { destination.lifecycle.currentState = Lifecycle.State.RESUMED }
+        val restore =
+            showGallery(owner = destination) { id ->
+                opened += id
+                destination.lifecycle.currentState = Lifecycle.State.STARTED
+            }
+        val existing = rows().single { it.name == "Loose" }.id
+        val imported = rows().single { it.name == "Study" }.id
+        compose.onNode(hasScrollToIndexAction()).performScrollToIndex(1)
+        compose.onNodeWithText("Loose").performClick()
+        compose.runOnIdle { gallery.importedArtworks.enqueue(imported) }
+        restore.emulateSavedInstanceStateRestore()
+        compose.runOnIdle {
+            assertEquals(listOf(existing), opened.toList())
+            destination.lifecycle.currentState = Lifecycle.State.RESUMED
+        }
+        compose.waitUntil(15_000) { opened.size == 2 }
+        compose.runOnIdle { destination.lifecycle.currentState = Lifecycle.State.RESUMED }
+        compose.waitForIdle()
+        assertEquals(listOf(existing, imported), opened.toList())
+        compose.runOnIdle { destination.lifecycle.currentState = Lifecycle.State.DESTROYED }
+    }
+
+    @Test
     fun retrySearchAndSelectionKeepHiddenArtworkOutOfDeleteConfirmation() {
         showGallery(failFirstRead = true)
         compose.onNodeWithContentDescription("Settings").assertIsDisplayed()
@@ -172,6 +206,8 @@ class GalleryControlsDeviceTest {
     private fun showGallery(
         failFirstRead: Boolean = false,
         failFirstSave: Boolean = false,
+        owner: LifecycleOwner? = null,
+        onOpen: (Long) -> Unit = { opened += it },
     ): StateRestorationTester {
         val repository =
             object : ProjectRepository by projects {
@@ -199,7 +235,9 @@ class GalleryControlsDeviceTest {
         restore.setContent {
             MaterialTheme {
                 Box(Modifier.requiredWidth(320.dp)) {
-                    GalleryScreen({ opened.add(it) }, {}, {}, viewModel = gallery, brushLibrary = brushes)
+                    CompositionLocalProvider(LocalLifecycleOwner provides (owner ?: LocalLifecycleOwner.current)) {
+                        GalleryScreen(onOpen, {}, {}, viewModel = gallery, brushLibrary = brushes)
+                    }
                 }
             }
         }

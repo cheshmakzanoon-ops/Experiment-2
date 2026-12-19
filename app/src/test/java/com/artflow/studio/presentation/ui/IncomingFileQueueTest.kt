@@ -102,4 +102,21 @@ class IncomingFileQueueTest {
             assertEquals(uri, queue.files.first())
             assertEquals(IncomingFiles.Receipt(0, 0), queue.offer(emptyList()))
         }
+
+    @Test
+    fun galleryLeavingAfterAnOfferBeforeDispatchKeepsTheAcceptedFileAtTheFront() =
+        runTest {
+            val queue = IncomingFileQueue(capacity = 2)
+            val first = mock(Uri::class.java)
+            val second = mock(Uri::class.java)
+            val collector = launch { queue.files.first() }
+            runCurrent()
+
+            assertEquals(IncomingFiles.Receipt(2, 0), queue.offer(listOf(first, second)))
+            collector.cancel()
+            collector.join()
+            assertTrue(collector.isCancelled)
+            assertEquals(first, queue.files.first())
+            assertEquals(second, queue.files.first())
+        }
 }

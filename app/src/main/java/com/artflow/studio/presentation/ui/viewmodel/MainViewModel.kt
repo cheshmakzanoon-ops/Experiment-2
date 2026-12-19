@@ -113,6 +113,7 @@ class MainViewModel
         val messageFlow: Flow<String> = messages.receiveAsFlow()
 
         internal val galleryShares = GalleryShareRequests()
+        internal val importedArtworks = GalleryImportQueue()
 
         private var allProjects: List<Project> = emptyList()
         private var stackNames: List<String> = emptyList()
@@ -411,6 +412,7 @@ class MainViewModel
                 .launch(galleryErrors) {
                     deletion.complete {
                         projectRepository.deleteProjectById(project.id)
+                        importedArtworks.remove(project.id)
                         PendingImports.discardProject(project.id)
                         withContext(Dispatchers.IO) { storage.deleteProjectFiles(project.id) }
                     }

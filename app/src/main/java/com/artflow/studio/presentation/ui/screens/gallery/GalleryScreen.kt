@@ -51,12 +51,9 @@ import coil.compose.AsyncImage
 import com.artflow.studio.R
 import com.artflow.studio.domain.model.Project
 import com.artflow.studio.domain.model.settings.GallerySort
-import com.artflow.studio.presentation.ui.IncomingFiles
 import com.artflow.studio.presentation.ui.viewmodel.BrushLibraryViewModel
 import com.artflow.studio.presentation.ui.viewmodel.MainUiState
 import com.artflow.studio.presentation.ui.viewmodel.MainViewModel
-import kotlinx.coroutines.flow.collect
-import kotlinx.coroutines.flow.takeWhile
 import kotlinx.coroutines.launch
 import java.io.File
 import java.text.SimpleDateFormat
@@ -121,26 +118,21 @@ fun GalleryScreen(
     }
     val context = LocalContext.current
     val imports =
-        remember(context, viewModel, brushLibrary, onNavigateToCanvas) {
+        remember(context, viewModel, brushLibrary) {
             GalleryImports(
                 context = context,
                 scope = scope,
                 viewModel = viewModel,
                 say = { snackbarHostState.showSnackbar(it) },
                 addBrushes = brushLibrary::importWhenReady,
-                openArtwork = onNavigateToCanvas,
+                openArtwork = viewModel.importedArtworks::enqueue,
             )
         }
     val importChoices =
         rememberImportChoices(imports) {
             scope.launch { snackbarHostState.showSnackbar(context.getString(R.string.gallery_picker_unavailable)) }
         }
-    // Files other apps open or share with ArtFlow are imported here, as the pickers' files are.
-    LaunchedEffect(imports) {
-        // Await each import. Navigation ends this visit immediately; later files remain queued
-        // until the artist returns, even before Compose disposes the gallery's coroutine scope.
-        IncomingFiles.files.takeWhile { !imports.open(it) }.collect()
-    }
+    GalleryImportNavigation(imports, viewModel.importedArtworks, showNewProjectDialog, onNavigateToCanvas)
 
     LaunchedEffect(Unit) {
         viewModel.messageFlow.collect { snackbarHostState.showSnackbar(it) }
@@ -257,6 +249,7 @@ fun GalleryScreen(
                                     onClick =
                                         dropUnlessResumed {
                                             if (chosen == null) {
+                                                viewModel.importedArtworks.remove(project.id)
                                                 onNavigateToCanvas(project.id)
                                             } else {
                                                 selection = if (project.id in chosen) chosen - project.id else chosen + project.id

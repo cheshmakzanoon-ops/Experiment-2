@@ -5,9 +5,13 @@ import android.net.Uri
 import android.os.BadParcelableException
 import android.os.Parcelable
 import androidx.core.content.IntentCompat
-import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.getAndUpdate
 
 /**
  * Files other apps hand to ArtFlow (Open with, Edit with, Share to). The activity queues them here and the
@@ -51,24 +55,29 @@ object IncomingFiles {
 
 /** Bounded, non-dropping intake shared by the activity and the gallery's suspending collector. */
 internal class IncomingFileQueue(
-    capacity: Int = IncomingFiles.MAX_PENDING_FILES,
+    private val capacity: Int = IncomingFiles.MAX_PENDING_FILES,
 ) {
     init {
         require(capacity in 1..IncomingFiles.MAX_PENDING_FILES)
     }
 
-    // The default overflow policy is SUSPEND: trySend refuses a full queue rather than
-    // evicting an earlier accepted file. A stopped collector does not close this channel.
-    private val queue = Channel<Uri>(capacity)
-    val files: Flow<Uri> = queue.receiveAsFlow()
+    // A channel can transfer ownership to a suspended receiver that is then cancelled before
+    // dispatch. Keep the URI queued until an active gallery collector actually runs.
+    private val pending = MutableStateFlow<List<Uri>>(emptyList())
+    val files: Flow<Uri> =
+        flow {
+            while (true) {
+                val batch = pending.first { it.isNotEmpty() }
+                currentCoroutineContext().ensureActive()
+                if (pending.compareAndSet(batch, batch.drop(1))) emit(batch.first())
+            }
+        }
 
     fun offer(intent: Intent?): IncomingFiles.Receipt = offer(IncomingFiles.uris(intent))
 
     fun offer(uris: List<Uri>): IncomingFiles.Receipt {
-        var accepted = 0
-        uris.forEach { uri ->
-            if (queue.trySend(uri).isSuccess) accepted++
-        }
+        val before = pending.getAndUpdate { queued -> queued + uris.take(capacity - queued.size) }
+        val accepted = minOf(uris.size, capacity - before.size)
         return IncomingFiles.Receipt(accepted = accepted, rejected = uris.size - accepted)
     }
 }
